@@ -1,0 +1,77 @@
+# Lastshot target image
+
+`ghcr.io/the-open-engine/lastshot-target` runs the native Lastshot server with the core harness
+adapters and their pinned CLIs. [Supported harnesses](../../docs/project/harness-adapters.md)
+
+## Run
+
+Direct targets accept unauthenticated requests. Bind to loopback, as below, or restrict the port
+to a trusted network.
+
+```bash
+docker run --detach --restart unless-stopped --name lastshot-target \
+  -p 127.0.0.1:8080:8080 \
+  -v lastshot-data:/var/lib/lastshot \
+  ghcr.io/the-open-engine/lastshot-target:latest
+
+lastshot target add local --url http://127.0.0.1:8080 --direct
+lastshot profile list --target local
+```
+
+Open `http://127.0.0.1:8080/ui/` for profiles and run history. The standalone UI and CLI use the
+same persistent catalog and default. Omitted scope, `--scope user` and `--scope org` all address
+that catalog. Use `lastshot profile --help` for editing commands.
+
+Git-backed runs use the exact remote revision. Local uncommitted changes stay on the client.
+A managed file workspace needs no Git source. [File workspaces](../../docs/concepts/execution.md#file-workspaces) ·
+[Source and delivery credentials](../../docs/concepts/targets.md#source-and-delivery-credentials)
+
+Closing the browser leaves runs active. After Docker restarts the container, interrupted runs
+appear as lost. Use `lastshot resume RUN_ID --target local` when recovery data exists. After a
+manual stop, use `docker start lastshot-target`. Mount the same `lastshot-data` volume when replacing
+the container to retain profiles and run history.
+
+When the browser uses a different port or an authenticated HTTPS proxy, set `--public-origin` to
+its exact origin. A proxy must forward WebSocket upgrades on `/native-v2/oecp`.
+
+```bash
+docker run --detach --restart unless-stopped --name lastshot-target \
+  -p 127.0.0.1:8185:8080 -v lastshot-data:/var/lib/lastshot \
+  ghcr.io/the-open-engine/lastshot-target:latest \
+  target serve --listen 0.0.0.0:8080 --public-origin http://127.0.0.1:8185 \
+  --storage /var/lib/lastshot/native-v2
+```
+
+## Run on Kubernetes
+
+Use the [Lastshot target Helm chart](../../charts/lastshot-target/README.md).
+
+## Environment scripts and Docker
+
+Pass `--environment FILE` when submitting a run. Setup runs as root before checkout and affects all
+runs in that container. Use separate targets for incompatible OS packages. Keep services in startup,
+which runs as the workspace user after checkout or recovery. Both hooks run again on resume.
+Install shared executables in `$LASTSHOT_TOOLS/bin` and repository dependencies in the workspace.
+Set `variables` for values that later hooks or agents need. [Hook lifecycle and example](../../docs/guides/runtime-environments.md#example-pinned-node-and-npm-dependencies)
+
+For a Git-backed run, use `contextRepositories` to give agents read-only checkouts of other
+repositories on the same forge. [Context repository setup](../../docs/guides/runtime-environments.md#read-only-context-repositories)
+
+The image includes Docker CLI, Buildx and Compose. Supply a daemon reachable by the workspace UID.
+A mounted socket grants control over its host, so use a dedicated or disposable daemon. For bind
+mounts, the daemon must see the workspace at the same absolute path. Detached containers outlive
+the run. Manage their names, reuse and cleanup with the daemon.
+
+## Build
+
+From the repository root, build the server and its embedded UI together.
+
+```bash
+docker build --pull -f docker/lastshot-target/Dockerfile -t lastshot-target:dev .
+```
+
+The Debian Trixie image includes Node.js 24, npm, Python 3.12, Rust 1.97, C/C++ build tools,
+OpenSSL and libffi headers, GitHub CLI and OpenSSH. Node-based harnesses use their pinned
+interpreter under `/opt/lastshot`, independently of the project's `PATH`. `agy` is standalone.
+The shared Rust toolchain is read-only. A worker can supply its own `RUSTUP_HOME` or `~/.rustup`;
+Cargo caches default to the worker's home. [Dockerfile](Dockerfile) · [Release workflow](../../.github/workflows/release.yml)

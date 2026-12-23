@@ -1,0 +1,46 @@
+# Lastshot target Helm chart
+
+The chart runs one direct target on a Linux amd64 node. Use a writable volume with POSIX ownership
+and permissions, and a namespace that allows root containers. The target starts as root to launch
+isolated worker UIDs.
+
+```sh
+helm upgrade --install lastshot-target \
+  oci://ghcr.io/the-open-engine/charts/lastshot-target \
+  --namespace lastshot --create-namespace --wait
+kubectl --namespace lastshot port-forward service/lastshot-target 8080:8080
+```
+
+Pass `--version X.Y.Z` to pin the chart and matching image. To test the source chart, replace the
+OCI URL with `./charts/lastshot-target`. To deploy a rebuilt image, set `image.tag` and, if needed,
+`image.repository`. A custom release name must start with a lowercase letter and contain only
+lowercase letters, digits and hyphens.
+
+Keep the port forward open. In a second terminal, use a matching CLI release to register the target.
+
+```sh
+lastshot target add kubernetes --url http://127.0.0.1:8080 --direct
+lastshot list --target kubernetes
+```
+
+Use `--target kubernetes` for runs and observation. Open `http://127.0.0.1:8080/ui/` for profiles
+and run history. [Source and credentials](../../docs/concepts/targets.md#source-and-delivery-credentials)
+
+## Access and storage
+
+Any workload that can reach the ClusterIP Service can submit runs. Restrict access with network
+policy or use a trusted cluster. Behind an authenticated proxy, restrict direct Service access,
+preserve the client-facing `Host` and forward WebSocket upgrades on `/native-v2/oecp`. Set
+`publicOrigin` to the browser's exact origin when changing the forwarded port or using HTTPS.
+
+Override `image.tag`, `resources`, `storage.size` or `storage.storageClassName` with `-f values.yaml`.
+Quote image tags. By default the chart uses its `appVersion` and the cluster's default storage class.
+An existing claim's class is fixed. It can grow if the storage class supports expansion.
+
+Replacing the pod marks interrupted runs as lost. Recover with `lastshot resume RUN_ID --target
+kubernetes` when a checkpoint is available. Helm retains the claim on uninstall. To reuse profiles
+and history, run `helm uninstall lastshot-target --namespace lastshot --cascade foreground --wait`,
+then reinstall with the same release name, namespace and storage values.
+
+For Docker workloads, provide a daemon reachable by the worker UID. Compose bind mounts need the
+same absolute path on the daemon host. [Docker access](../../docker/lastshot-target/README.md#environment-scripts-and-docker)

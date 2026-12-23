@@ -1,0 +1,27 @@
+[package]
+name = "lastshot-world-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI launcher for lastshot-world"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lastshot-world"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+lastshot-world-core.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+rusqlite.workspace = true
+time.workspace = true

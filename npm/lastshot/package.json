@@ -1,0 +1,47 @@
+{
+  "name": "@the-open-engine-company/lastshot",
+  "version": "0.0.0-development",
+  "description": "Build your own software factory. Define how coding agents take a task through implementation, code review, testing and repair, as a graph the engine enforces.",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "github-copilot",
+    "coding-agents",
+    "ai-agents",
+    "multi-agent",
+    "agent-orchestration",
+    "code-review",
+    "verification",
+    "cli",
+    "autonomous-software-production",
+    "workflow-engine",
+    "qa-automation"
+  ],
+  "homepage": "https://lastshot.sh",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/the-open-engine/lastshot.git"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "lastshot": "bin/lastshot.js"
+  },
+  "scripts": {
+    "postinstall": "node install.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "skills/",
+    "install.js",
+    "targets.json",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

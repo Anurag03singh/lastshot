@@ -1,0 +1,14 @@
+{
+  "name": "the-open-engine",
+  "owner": {
+    "name": "The Open Engine"
+  },
+  "description": "Lastshot skills and its hosted Platform connection.",
+  "plugins": [
+    {
+      "name": "lastshot",
+      "source": "./plugins/lastshot-claude",
+      "description": "Plan software changes, design workflows, and run verified work on Lastshot Platform."
+    }
+  ]
+}

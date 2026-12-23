@@ -1,0 +1,15 @@
+{
+  "name": "lastshot",
+  "displayName": "Lastshot",
+  "version": "0.2.10",
+  "description": "Plan software changes, design workflows, and run verified work on Lastshot Platform.",
+  "author": {
+    "name": "The Open Engine",
+    "url": "https://lastshot.sh"
+  },
+  "homepage": "https://lastshot.sh",
+  "repository": "https://github.com/the-open-engine/lastshot",
+  "license": "MIT",
+  "icon": "./assets/icon.png",
+  "privacyPolicyUrl": "https://app.lastshot.sh/legal/privacy"
+}

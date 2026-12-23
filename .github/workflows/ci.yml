@@ -1,0 +1,776 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  classify:
+    name: Classify changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.paths.outputs.native }}
+      world: ${{ steps.paths.outputs.world }}
+      world_rust: ${{ steps.paths.outputs.world_rust }}
+      python: ${{ steps.paths.outputs.python }}
+      tooling: ${{ steps.paths.outputs.tooling }}
+      npm: ${{ steps.paths.outputs.npm }}
+      docs: ${{ steps.paths.outputs.docs }}
+      readme: ${{ steps.paths.outputs.readme }}
+      readme_only: ${{ steps.paths.outputs.readme_only }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select CI lanes
+        id: paths
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+        run: bash .github/select-ci-lanes.sh | tee -a "$GITHUB_OUTPUT"
+
+  quick-check:
+    name: PR checks
+    needs: classify
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Opcore
+        if: needs.classify.outputs.readme_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          directory="$RUNNER_TEMP/opcore"
+          archive=opcore-v0.3.2-linux-x86_64.tar.gz
+          mkdir -p "$directory"
+          node scripts/distribution/github-release-asset.js the-open-engine/opcore v0.3.2 SHA256SUMS "$directory/SHA256SUMS"
+          node scripts/distribution/github-release-asset.js the-open-engine/opcore v0.3.2 "$archive" "$directory/$archive"
+          # Preserve the immutable archive binding published in the npm 0.3.2 package.
+          echo "c88ec2e1e2cbcbc20aada9fad35811108f15a9f1b7e7a2f48a59a726eb3daaf9  $directory/$archive" | sha256sum --check -
+          (cd "$directory" && sha256sum --check --ignore-missing SHA256SUMS)
+          tar -xzf "$directory/$archive" -C "$directory" opcore-linux-x86_64/bin/opcore
+          echo "$directory/opcore-linux-x86_64/bin" >> "$GITHUB_PATH"
+          "$directory/opcore-linux-x86_64/bin/opcore" --version
+
+      - name: Check source structure before queue admission
+        if: needs.classify.outputs.readme_only != 'true'
+        run: opcore check --repo . --committed --comparison all --providers fast
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: needs.classify.outputs.native == 'true' || needs.classify.outputs.world_rust == 'true'
+        with:
+          toolchain: 1.97.0
+          components: rustfmt
+
+      - name: Install repository tooling
+        run: npm ci --ignore-scripts
+
+      - name: Check Rust formatting
+        if: needs.classify.outputs.native == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Check World Rust formatting
+        if: needs.classify.outputs.world_rust == 'true'
+        run: cargo fmt --manifest-path world/Cargo.toml --all -- --check
+
+      - name: Check repository tooling and workflow formatting
+        run: |
+          npm run lint
+          npx --no-install prettier --check .github/workflows/*.yml
+
+      - name: Test CI routing and delivery contracts
+        run: >-
+          node --test
+          tests/tooling/ci-*.test.js
+          tests/tooling/greptile-gate.test.js
+          tests/tooling/release-contract.test.js
+          tests/tooling/plugins.test.js
+
+      - name: Check generated plugins and content versions
+        env:
+          PLUGIN_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/plugins.js check --base "$PLUGIN_BASE_SHA"
+
+  readme-check:
+    name: README
+    needs: classify
+    if: needs.classify.outputs.readme == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install repository tooling
+        run: npm ci --ignore-scripts
+
+      - name: Check README formatting and documentation contracts
+        run: |
+          npx --no-install prettier --check README.md
+          node --test tests/tooling/docs-agent-contract.test.js
+
+  tooling-check:
+    name: Repository tooling
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.tooling == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.97.0
+
+      - name: Install repository tooling
+        run: npm ci --ignore-scripts
+
+      - name: Lint repository tooling
+        run: npm run lint
+
+      - name: Run repository tooling tests
+        run: npm test
+
+      - name: Validate distribution contract
+        run: npm run distribution:check
+
+      - name: Validate generated protocol artifacts
+        run: npm run protocol:check
+
+  npm-check:
+    name: npm package (${{ matrix.os }})
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.npm == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Preserve package line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install repository tooling
+        run: npm ci --ignore-scripts
+
+      - name: Lint npm and distribution code
+        run: npm run lint
+
+      - name: Test packed npm installation and distribution contracts
+        run: >-
+          node --test
+          tests/tooling/distribution.test.js
+          tests/tooling/npm-package-install.test.js
+          tests/tooling/npm-shim.test.js
+          tests/tooling/npm-skill-install.test.js
+
+      - name: Validate distribution contract
+        run: npm run distribution:check
+
+  python-check:
+    name: Python SDK
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/python
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: sdks/python/pyproject.toml
+
+      - name: Install SDK development dependencies
+        run: >-
+          python -m pip install --disable-pip-version-check -e '.[dev]'
+
+      - name: Parse workflow YAML
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          import yaml
+
+          for workflow in sorted(Path('../../.github/workflows').glob('*.yml')):
+              with workflow.open(encoding='utf-8') as source:
+                  yaml.safe_load(source)
+          PY
+
+      - name: Lint and format check
+        run: |
+          python -m ruff check src tests examples
+          python -m ruff format --check src tests examples
+          pydoclint src/lastshot
+
+      - name: Type check
+        run: python -m mypy src examples
+
+      - name: Run SDK tests
+        run: python -m pytest
+
+      - name: Compile SDK examples
+        run: python -m compileall -q examples
+
+      - name: Build and inspect a platform wheel
+        env:
+          SOURCE_DATE_EPOCH: 1704067200
+          LASTSHOT_PYTHON_VERSION: 8.0.0.post1
+          LASTSHOT_PYTHON_WHEEL_PLATFORM: manylinux_2_17_x86_64
+          LASTSHOT_BINARY: /bin/true
+          LASTSHOT_RESTIC_BINARY: /bin/true
+        run: |
+          python -m build --wheel --outdir dist/first
+          python -m build --wheel --outdir dist/second
+          cmp dist/first/*.whl dist/second/*.whl
+          python -m twine check dist/first/*.whl
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(
+              Path('dist/first').glob(
+                  'the_open_engine_lastshot-8.0.0.post1-py3-none-manylinux_2_17_x86_64.whl'
+              )
+          )
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as archive:
+              names = set(archive.namelist())
+          assert any(name.endswith('/lastshot/_bin/lastshot') for name in names), names
+          assert any(name.endswith('/lastshot/_bin/restic') for name in names), names
+          PY
+
+  docs-check:
+    name: Strict documentation
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install repository tooling
+        run: npm ci --ignore-scripts
+
+      - name: Test documentation and publication contracts
+        run: >-
+          node --test
+          tests/tooling/docs-agent-contract.test.js
+          tests/tooling/docs-versions.test.js
+          tests/tooling/release-contract.test.js
+
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            docs/requirements.lock
+            docs/requirements.txt
+            sdks/python/pyproject.toml
+
+      - name: Install documentation dependencies
+        run: >-
+          python -m pip install --disable-pip-version-check
+          -e './sdks/python[dev]' -r docs/requirements.lock
+
+      - name: Parse workflow YAML
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          import yaml
+
+          for workflow in sorted(Path('.github/workflows').glob('*.yml')):
+              with workflow.open(encoding='utf-8') as source:
+                  yaml.safe_load(source)
+          PY
+
+      - name: Build strict documentation
+        run: |
+          python tests/docs/render_metadata.py
+          python -m mkdocs build --strict
+          test -f site/guides/index.html
+          test -f site/manifest.json
+          grep -q 'id="lastshot.Client"' site/reference/python/client/index.html
+          grep -q 'id="lastshot.RunResult"' site/reference/python/results/index.html
+          grep -q 'id="lastshot.InvalidRequestError"' site/reference/python/errors/index.html
+
+  hosted-runs-conformance:
+    name: Hosted Runs v5 (${{ matrix.os }}, ${{ matrix.suite }})
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.native == 'true'
+    strategy:
+      fail-fast: ${{ github.event_name == 'merge_group' }}
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        suite: [cluster-and-lib, integration-portable, integration-local]
+        exclude:
+          - os: windows-latest
+            suite: integration-local
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.97.0
+      - name: Restore Cargo registry and compiled dependencies from main
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/deps/
+            target/debug/build/
+            target/debug/.fingerprint/
+          key: hosted-v5-cargo-${{ runner.os }}-${{ runner.arch }}-1.97.0-${{ hashFiles('Cargo.lock', 'world/Cargo.lock') }}
+          restore-keys: |
+            hosted-v5-cargo-${{ runner.os }}-${{ runner.arch }}-1.97.0-
+      - name: Build shared standalone and embedded viewer
+        run: |
+          npm --prefix ui ci --ignore-scripts
+          npm --prefix ui run build
+      - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - name: Restore pinned Restic sidecar binary from main
+        id: restic-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: restic-output
+          key: restic-${{ runner.os }}-${{ runner.arch }}-go1.27.1-${{ hashFiles('scripts/distribution/build-restic.sh', 'scripts/distribution/github-release-asset.js') }}
+      - name: Prepare the repository-pinned checkpoint sidecar
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOTOOLCHAIN: go1.27.1
+          GOFLAGS: -p=2
+        run: |
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) target=x86_64-unknown-linux-musl; executable=restic ;;
+            macOS/ARM64) target=aarch64-apple-darwin; executable=restic ;;
+            macOS/X64) target=x86_64-apple-darwin; executable=restic ;;
+            Windows/X64) target=x86_64-pc-windows-msvc; executable=restic.exe ;;
+            *) exit 1 ;;
+          esac
+          cached="restic-output/$target/$executable"
+          verified=false
+          if [[ -f "$cached" ]]; then
+            metadata="$(go version -m "$cached" 2>/dev/null || true)"
+            if grep --fixed-strings --quiet $'golang.org/x/crypto\tv0.55.0' <<<"$metadata" \
+              && grep --fixed-strings --quiet $'golang.org/x/net\tv0.58.0' <<<"$metadata" \
+              && grep --fixed-strings --quiet $'golang.org/x/text\tv0.41.0' <<<"$metadata" \
+              && grep --fixed-strings --quiet $'google.golang.org/grpc\tv1.83.2' <<<"$metadata"; then
+              verified=true
+            else
+              rm -f "$cached"
+            fi
+          fi
+          if [[ "$verified" != true ]]; then
+            scripts/distribution/build-restic.sh "$PWD/restic-output" "$target"
+          fi
+          mkdir -p target/debug
+          cp "$cached" "target/debug/$executable"
+      - name: Run shared wire and native v5 regressions
+        run: python scripts/test-hosted-runs-v5.py --suite ${{ matrix.suite }}
+      - name: Test SDK stream frame boundaries
+        if: matrix.suite == 'cluster-and-lib'
+        run: |
+          python -m pip install --disable-pip-version-check -e './sdks/python[dev]'
+          python -m pytest sdks/python/tests/test_process.py sdks/python/tests/test_client.py -k "stream_frame or oversized_request_stream or large_request_suspensions"
+
+  hosted-runs-world-viewer:
+    name: Hosted Runs World & Viewer (${{ matrix.os }})
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.native == 'true'
+    strategy:
+      fail-fast: ${{ github.event_name == 'merge_group' }}
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            world/web/package-lock.json
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.97.0
+      - name: Restore Cargo registry and compiled dependencies from main
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/deps/
+            target/debug/build/
+            target/debug/.fingerprint/
+          key: hosted-v5-cargo-${{ runner.os }}-${{ runner.arch }}-1.97.0-${{ hashFiles('Cargo.lock', 'world/Cargo.lock') }}
+          restore-keys: |
+            hosted-v5-cargo-${{ runner.os }}-${{ runner.arch }}-1.97.0-
+      - name: Build shared standalone and embedded viewer
+        run: |
+          npm --prefix ui ci --ignore-scripts
+          npm --prefix ui run build
+      - &world-build
+        name: Build and test the World player
+        shell: bash
+        run: |
+          npm --prefix world/web ci --ignore-scripts --no-audit --no-fund
+          npm --prefix world/web run build
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            npm --prefix world/web test
+          fi
+      - &world-rust
+        name: Test the World Rust workspace
+        if: runner.os == 'Linux' && needs.classify.outputs.world_rust == 'true'
+        run: cargo test --locked --manifest-path world/Cargo.toml --target-dir target
+      - name: Build the combined CLI
+        run: cargo build --locked -p lastshot --bin lastshot --features ui,world
+      - &world-replay
+        name: Exercise the embedded World player
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            node world/web/tests/e2e-lastshot.mjs target/debug/lastshot
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            node world/web/tests/e2e-lastshot.mjs target/debug/lastshot.exe --smoke
+          else
+            node world/web/tests/e2e-lastshot.mjs target/debug/lastshot --smoke
+          fi
+      - name: Test repository viewer
+        if: runner.os == 'Linux'
+        working-directory: ui
+        run: node --import tsx --test --test-concurrency=1 src/*.test.ts
+      - name: Test viewer lifecycle handoffs
+        if: runner.os != 'Linux'
+        working-directory: ui
+        run: node --import tsx --test src/history-v5-lifecycle.test.ts
+
+  # Native changes already exercise the player with the combined CLI above.
+  world-check:
+    name: World replay (${{ matrix.os }})
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.world == 'true' && needs.classify.outputs.native == 'false'
+    strategy:
+      fail-fast: ${{ github.event_name == 'merge_group' }}
+      matrix:
+        os: ${{ fromJSON(needs.classify.outputs.world_rust == 'false' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: world/web/package-lock.json
+      - *world-build
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.97.0
+      - name: Restore Cargo registry and compiled dependencies from main
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/deps/
+            target/debug/build/
+            target/debug/.fingerprint/
+          key: hosted-v5-cargo-${{ runner.os }}-${{ runner.arch }}-1.97.0-${{ hashFiles('Cargo.lock', 'world/Cargo.lock') }}
+          restore-keys: |
+            hosted-v5-cargo-${{ runner.os }}-${{ runner.arch }}-1.97.0-
+      - *world-rust
+      - name: Build the CLI with World
+        run: cargo build --locked -p lastshot --bin lastshot --features world
+      - *world-replay
+
+  target-image:
+    name: Target image
+    needs: classify
+    if: github.event_name != 'pull_request' && needs.classify.outputs.native == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+
+      - name: Build canonical target image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker build --pull --platform linux/amd64 \
+            --secret id=github_token,env=GH_TOKEN \
+            --file docker/lastshot-target/Dockerfile \
+            --tag lastshot-target:ci .
+
+      - name: Smoke embedded UI and target restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          container="$(docker run --detach --publish 127.0.0.1:4185:8080 \
+            lastshot-target:ci target serve --listen 0.0.0.0:8080 \
+            --public-origin http://127.0.0.1:4185 --storage /var/lib/lastshot/native-v2)"
+          trap 'docker logs "$container"; docker rm --force --volumes "$container"' EXIT
+          node tests/tooling/smoke-ui.js --url http://127.0.0.1:4185
+          node tests/tooling/smoke-environment.js --url http://127.0.0.1:4185 \
+            --revision "$(git rev-parse HEAD)" --container "$container"
+          docker stop --time 20 "$container"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+          docker start "$container"
+          node tests/tooling/smoke-ui.js --url http://127.0.0.1:4185
+          docker stop --time 20 "$container"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+
+      - name: Smoke executable and bundled harnesses
+        run: |
+          docker run --rm --platform linux/amd64 lastshot-target:ci --version
+          docker run --rm --platform linux/amd64 --entrypoint codex lastshot-target:ci --version
+          docker run --rm --platform linux/amd64 --entrypoint claude lastshot-target:ci --version
+          docker run --rm --platform linux/amd64 --network none --read-only \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 --env HOME=/work \
+            --entrypoint copilot lastshot-target:ci --no-auto-update --version
+          docker run --rm --platform linux/amd64 --network none --read-only \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 --env HOME=/work \
+            --entrypoint pi lastshot-target:ci --version
+          docker run --rm --platform linux/amd64 --network none --read-only \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 --env HOME=/work \
+            --entrypoint agy lastshot-target:ci --version
+
+      - name: Smoke GitHub delivery pagination
+        run: |
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            --user 10001:10001 \
+            --mount "type=bind,src=${PWD}/docker/lastshot-target/smoke-github.py,dst=/smoke.py,readonly" \
+            --entrypoint /usr/bin/env \
+            lastshot-target:ci -i PATH=/usr/local/bin:/usr/bin:/bin python3 /smoke.py
+
+      - name: Compile with the isolated runtime toolchains
+        run: |
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 \
+            --mount "type=bind,src=${PWD}/docker/lastshot-target/smoke-toolchains.sh,dst=/smoke.sh,readonly" \
+            --mount "type=bind,src=${PWD}/rust-toolchain.toml,dst=/rust-toolchain.toml,readonly" \
+            --entrypoint /usr/bin/env \
+            lastshot-target:ci -i HOME=/work/home PATH=/usr/local/bin:/usr/bin:/bin \
+            /bin/sh /smoke.sh
+
+  opcore-check:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/opcore.yml
+
+  required:
+    name: required
+    if: always()
+    needs:
+      [
+        classify,
+        quick-check,
+        opcore-check,
+        readme-check,
+        tooling-check,
+        npm-check,
+        python-check,
+        docs-check,
+        target-image,
+        hosted-runs-conformance,
+        hosted-runs-world-viewer,
+        world-check,
+      ]
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+    steps:
+      - name: Require every selected lane
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          QUICK_RESULT: ${{ needs.quick-check.result }}
+          OPCORE_RESULT: ${{ needs.opcore-check.result }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          NATIVE_SELECTED: ${{ needs.classify.outputs.native }}
+          WORLD_SELECTED: ${{ needs.classify.outputs.world }}
+          WORLD_RUST_SELECTED: ${{ needs.classify.outputs.world_rust }}
+          WORLD_RESULT: ${{ needs.world-check.result }}
+          PYTHON_SELECTED: ${{ needs.classify.outputs.python }}
+          TOOLING_SELECTED: ${{ needs.classify.outputs.tooling }}
+          NPM_SELECTED: ${{ needs.classify.outputs.npm }}
+          DOCS_SELECTED: ${{ needs.classify.outputs.docs }}
+          README_SELECTED: ${{ needs.classify.outputs.readme }}
+          README_RESULT: ${{ needs.readme-check.result }}
+          TOOLING_RESULT: ${{ needs.tooling-check.result }}
+          NPM_RESULT: ${{ needs.npm-check.result }}
+          DOCS_RESULT: ${{ needs.docs-check.result }}
+          PYTHON_RESULT: ${{ needs.python-check.result }}
+          IMAGE_RESULT: ${{ needs.target-image.result }}
+          HOSTED_CONFORMANCE_RESULT: ${{ needs.hosted-runs-conformance.result }}
+          HOSTED_WORLD_VIEWER_RESULT: ${{ needs.hosted-runs-world-viewer.result }}
+        run: |
+          set -euo pipefail
+          [[ "$CLASSIFY_RESULT" == "success" ]] || {
+            echo "::error::classify concluded with $CLASSIFY_RESULT"
+            exit 1
+          }
+          case "$EVENT_NAME" in
+            pull_request) QUICK_SELECTED=true; FULL_SELECTED=false ;;
+            merge_group|workflow_dispatch) QUICK_SELECTED=false; FULL_SELECTED=true ;;
+            *) echo "::error::Unsupported CI event: $EVENT_NAME" >&2; exit 1 ;;
+          esac
+          require_result() {
+            local selected="$1"
+            local result="$2"
+            local name="$3"
+            local full_only="${4:-false}"
+            [[ "$selected" == "true" || "$selected" == "false" ]] || {
+              echo "::error::$name has invalid selection value: $selected"
+              exit 1
+            }
+            if [[ "$full_only" == "true" && "$FULL_SELECTED" == "false" ]]; then
+              selected=false
+            fi
+            if [[ "$selected" == "true" && "$result" != "success" ]]; then
+              echo "::error::$name concluded with $result"
+              exit 1
+            fi
+            if [[ "$selected" != "true" && "$result" != "skipped" ]]; then
+              echo "::error::$name should be skipped, got $result"
+              exit 1
+            fi
+          }
+          require_result "$QUICK_SELECTED" "$QUICK_RESULT" quick-check
+          require_result "$FULL_SELECTED" "$OPCORE_RESULT" opcore-check
+          require_result "$README_SELECTED" "$README_RESULT" readme-check
+          require_result "$TOOLING_SELECTED" "$TOOLING_RESULT" tooling-check true
+          require_result "$NPM_SELECTED" "$NPM_RESULT" npm-check true
+          require_result "$DOCS_SELECTED" "$DOCS_RESULT" docs-check true
+          require_result "$NATIVE_SELECTED" "$IMAGE_RESULT" target-image true
+          require_result "$NATIVE_SELECTED" "$HOSTED_CONFORMANCE_RESULT" hosted-runs-conformance true
+          require_result "$NATIVE_SELECTED" "$HOSTED_WORLD_VIEWER_RESULT" hosted-runs-world-viewer true
+          case "$WORLD_SELECTED/$WORLD_RUST_SELECTED" in
+            true/true|true/false|false/false) ;;
+            *) echo "::error::Invalid World selection"; exit 1 ;;
+          esac
+          # Hosted Runs includes the same World steps on native and mixed changes.
+          if [[ "$NATIVE_SELECTED" == true ]]; then WORLD_SELECTED=false; fi
+          require_result "$WORLD_SELECTED" "$WORLD_RESULT" world-check true
+          require_result "$PYTHON_SELECTED" "$PYTHON_RESULT" python-check true
+
+      - name: Wait for Greptile review
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          while true; do
+            review_status="$(gh api --paginate --slurp \
+              "repos/$GITHUB_REPOSITORY/commits/$REVIEW_HEAD_SHA/check-runs?per_page=100" |
+              jq -r '[.[].check_runs[] | select(.app.id == 867647 and .name == "Greptile Review")] | max_by(.id) | .status // "pending"')"
+            if [[ "$review_status" == "completed" ]]; then
+              break
+            fi
+            echo "Waiting for Greptile to finish reviewing $REVIEW_HEAD_SHA ($review_status)"
+            sleep 15
+          done

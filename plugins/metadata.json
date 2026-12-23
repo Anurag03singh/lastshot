@@ -1,0 +1,14 @@
+{
+  "name": "lastshot",
+  "version": "0.2.10",
+  "marketplace": "the-open-engine",
+  "displayName": "Lastshot",
+  "description": "Plan software changes, design workflows, and run verified work on Lastshot Platform.",
+  "publisher": "The Open Engine",
+  "websiteURL": "https://lastshot.sh",
+  "supportURL": "https://github.com/the-open-engine/lastshot/issues",
+  "privacyPolicyURL": "https://app.lastshot.sh/legal/privacy",
+  "termsOfServiceURL": "https://app.lastshot.sh/legal/terms",
+  "documentationURL": "https://the-open-engine.github.io/lastshot/current/guides/plugins/",
+  "icon": "plugins/assets/lastshot-seal.png"
+}

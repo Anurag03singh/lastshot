@@ -1,0 +1,343 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { it } = require('node:test');
+const yaml = require('js-yaml');
+const { classifyPaths } = require('../../.github/ci-path-classifier');
+const { parseReleaseCommit } = require('../../scripts/release-notes');
+
+const root = path.resolve(__dirname, '..', '..');
+const readWorkflow = (name) =>
+  yaml.load(fs.readFileSync(path.join(root, '.github/workflows', name), 'utf8'));
+const ci = readWorkflow('ci.yml');
+const prPolicy = readWorkflow('pr-policy.yml');
+const fullJobs = [
+  'tooling-check',
+  'npm-check',
+  'python-check',
+  'docs-check',
+  'target-image',
+  'hosted-runs-conformance',
+  'hosted-runs-world-viewer',
+  'world-check',
+  'opcore-check',
+];
+
+it('keeps squash validation in semantic and reruns it on PR body edits', () => {
+  assert.equal(prPolicy.jobs.semantic.name, 'semantic');
+  assert.equal(prPolicy.jobs.semantic.if, undefined);
+  assert.ok(prPolicy.on.pull_request.types.includes('edited'));
+  const step = prPolicy.jobs.semantic.steps.find(
+    (step) => step.name === 'Validate pull request body and squash commit'
+  );
+  assert.equal(step.if, "${{ github.event_name == 'pull_request' }}");
+});
+
+function validateSquash(pullRequest) {
+  const step = prPolicy.jobs.semantic.steps.find(
+    (step) => step.name === 'Validate pull request body and squash commit'
+  );
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lastshot-pr-summary-'));
+  const eventPath = path.join(directory, 'event.json');
+  try {
+    fs.writeFileSync(eventPath, JSON.stringify({ pull_request: pullRequest }));
+    const result = spawnSync('bash', ['-c', step.run], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, GITHUB_EVENT_PATH: eventPath },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    return result;
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const releaseSummary = 'Describe the release summary policy.';
+for (const [name, body, expectedSummary] of [
+  ['null body', null, ''],
+  ['blank body', ' \n\t', ''],
+  ['missing heading', 'Describe the release summary policy.', ''],
+  ['plain heading', 'Summary\n\nDescribe the release summary policy.', ''],
+  ['empty summary', '## Summary', ''],
+  ['whitespace-only summary', '## Summary\n\n \t\n', ''],
+  ['empty summary before testing', '## Summary\n\n## Testing\n\nPassed.', ''],
+  ['valid summary', `## Summary\n\n${releaseSummary}`, releaseSummary],
+  [
+    'summary after another heading',
+    `## Context\n\nRelease metadata.\n\n## Summary\n\n${releaseSummary}\n\n## Testing\n\nPassed.`,
+    releaseSummary,
+  ],
+  [
+    'case and CRLF',
+    `## summary\r\n\r\n${releaseSummary}\r\n\r\n## Testing\r\nPassed.`,
+    releaseSummary,
+  ],
+]) {
+  it(
+    `matches release parsing for a PR with ${name}`,
+    { skip: process.platform === 'win32' },
+    () => {
+      const title = 'docs: describe release summaries';
+      const commit = {
+        hash: 'a'.repeat(40), // A new commit, outside historical recovery exceptions.
+        subject: `${title} (#1721)`,
+        body: body || '',
+      };
+      if (expectedSummary) {
+        assert.equal(parseReleaseCommit(commit).summary, expectedSummary);
+      } else {
+        assert.throws(() => parseReleaseCommit(commit), /has no release summary/);
+      }
+      const result = validateSquash({ title, body });
+      assert.equal(result.status === 0, Boolean(expectedSummary), result.stderr);
+      if (!expectedSummary) assert.match(result.stderr, /nonempty.*## Summary/);
+    }
+  );
+}
+
+it('still lints the proposed squash title', { skip: process.platform === 'win32' }, () => {
+  const result = validateSquash({
+    title: 'Invalid title',
+    body: `## Summary\n\n${releaseSummary}`,
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /type-empty/);
+});
+
+it('runs bounded v5 conformance on all native OSes and preserves owned prefixes', () => {
+  for (const job of ['native-check', 'macos-check', 'coverage-check']) {
+    assert.equal(Object.hasOwn(ci.jobs, job), false, job);
+  }
+  assert.equal(ci.jobs['target-image'].name, 'Target image');
+  assert.deepEqual(ci.jobs['hosted-runs-conformance'].strategy.matrix.os, [
+    'ubuntu-latest',
+    'macos-latest',
+    'windows-latest',
+  ]);
+  const expectedSuites = ['cluster-and-lib', 'integration-portable', 'integration-local'];
+  assert.deepEqual(ci.jobs['hosted-runs-conformance'].strategy.matrix.suite, expectedSuites);
+  assert.deepEqual(ci.jobs['hosted-runs-conformance'].strategy.matrix.exclude, [
+    { os: 'windows-latest', suite: 'integration-local' },
+  ]);
+  const v5RunnerSource = fs.readFileSync(
+    path.join(root, 'scripts', 'test-hosted-runs-v5.py'),
+    'utf8'
+  );
+  const suitesMatch = v5RunnerSource.match(/SUITES\s*=\s*\(([^)]+)\)/);
+  assert.ok(suitesMatch, 'scripts/test-hosted-runs-v5.py must declare SUITES');
+  const scriptSuites = [...suitesMatch[1].matchAll(/['"]([^'"]+)['"]/g)]
+    .map((match) => match[1])
+    .filter((suite) => suite !== 'all');
+  assert.deepEqual(scriptSuites, expectedSuites);
+  assert.ok(
+    ci.jobs['hosted-runs-conformance'].steps.some(
+      (step) => step.run === 'python scripts/test-hosted-runs-v5.py --suite ${{ matrix.suite }}'
+    )
+  );
+  const sdkStep = ci.jobs['hosted-runs-conformance'].steps.find(
+    (step) => step.name === 'Test SDK stream frame boundaries'
+  );
+  assert.equal(sdkStep?.if, "matrix.suite == 'cluster-and-lib'");
+  assert.deepEqual(ci.jobs['hosted-runs-world-viewer'].strategy.matrix.os, [
+    'ubuntu-latest',
+    'macos-latest',
+    'windows-latest',
+  ]);
+  for (const stepName of [
+    'Build shared standalone and embedded viewer',
+    'Build and test the World player',
+    'Test the World Rust workspace',
+    'Build the combined CLI',
+    'Exercise the embedded World player',
+    'Test repository viewer',
+    'Test viewer lifecycle handoffs',
+  ]) {
+    assert.ok(
+      ci.jobs['hosted-runs-world-viewer'].steps.some((step) => step.name === stepName),
+      `hosted-runs-world-viewer should include ${stepName}`
+    );
+  }
+  const steps = ci.jobs['hosted-runs-conformance'].steps;
+  const sidecar = steps.findIndex((step) => step.run?.includes('build-restic.sh'));
+  const go = steps.findIndex((step) => step.uses?.startsWith('actions/setup-go@'));
+  assert.ok(go >= 0 && go < sidecar, 'install Go before building Restic on every OS');
+  assert.equal(steps[go].if, undefined);
+  assert.match(steps[go].uses, /@[0-9a-f]{40}$/);
+  assert.equal(`go${steps[go].with['go-version']}`, steps[sidecar].env.GOTOOLCHAIN);
+  for (const jobName of ['hosted-runs-conformance', 'hosted-runs-world-viewer', 'world-check']) {
+    assert.equal(
+      ci.jobs[jobName].strategy['fail-fast'],
+      "${{ github.event_name == 'merge_group' }}",
+      jobName
+    );
+    const caches = ci.jobs[jobName].steps.filter((step) => step.uses?.startsWith('actions/cache'));
+    assert.ok(caches.length >= 1, `${jobName} should restore pinned caches from main`);
+    for (const cache of caches) {
+      assert.match(cache.uses, /^actions\/cache\/restore@[0-9a-f]{40}$/);
+    }
+  }
+  const cacheWarm = readWorkflow('ci-cache-warm.yml');
+  assert.deepEqual(cacheWarm.on.push.branches, ['main']);
+  assert.deepEqual(cacheWarm.jobs.warm.strategy.matrix.os, [
+    'ubuntu-latest',
+    'macos-latest',
+    'windows-latest',
+  ]);
+  for (const step of cacheWarm.jobs.warm.steps) {
+    if (step.uses) {
+      assert.match(step.uses, /@[0-9a-f]{40}$/, step.uses);
+    }
+  }
+  for (const prefix of ['crates/', 'docker/lastshot-target/', 'protocol/', 'ui/', 'lastshot/']) {
+    assert.equal(classifyPaths([prefix + 'regression']).native, true, prefix);
+  }
+});
+
+it('runs full CI once in the merge queue and preserves manual full validation', () => {
+  assert.equal(Object.hasOwn(ci.on, 'push'), false);
+  assert.deepEqual(ci.on.merge_group.types, ['checks_requested']);
+  assert.equal(Object.hasOwn(ci.on, 'workflow_dispatch'), true);
+  assert.equal(ci.jobs['quick-check'].if, "github.event_name == 'pull_request'");
+  assert.equal(ci.jobs.required.name, 'required');
+  assert.equal(ci.jobs.required.if, 'always()');
+  for (const job of fullJobs) {
+    assert.match(ci.jobs[job].if, /^github\.event_name != 'pull_request'/, job);
+    assert.ok(ci.jobs.required.needs.includes(job), job);
+  }
+  assert.ok(ci.jobs.required.needs.includes('quick-check'));
+  for (const [job, filename] of [['opcore-check', 'opcore.yml']]) {
+    assert.equal(ci.jobs[job].uses, `./.github/workflows/${filename}`);
+    assert.deepEqual(Object.keys(readWorkflow(filename).on).sort(), [
+      'workflow_call',
+      'workflow_dispatch',
+    ]);
+  }
+});
+
+function environment(event) {
+  const gate = ci.jobs.required.steps[0];
+  const env = Object.fromEntries(
+    Object.keys(gate.env).map((key) => [key, key.endsWith('_SELECTED') ? 'true' : 'success'])
+  );
+  env.EVENT_NAME = event;
+  env.WORLD_RESULT = 'skipped'; // The native matrix covers World on full runs.
+  env.QUICK_RESULT = event === 'pull_request' ? 'success' : 'skipped';
+  if (event === 'pull_request') {
+    for (const key of Object.keys(env)) {
+      if (
+        key.endsWith('_RESULT') &&
+        !['CLASSIFY_RESULT', 'QUICK_RESULT', 'README_RESULT'].includes(key)
+      ) {
+        env[key] = 'skipped';
+      }
+    }
+  }
+  return env;
+}
+
+function accepted(env) {
+  const result = spawnSync('bash', ['-c', ci.jobs.required.steps[0].run], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
+  assert.ifError(result.error);
+  return result.status === 0;
+}
+
+it(
+  'requires the real PR checks and forbids full jobs on a pull request',
+  { skip: process.platform === 'win32' },
+  () => {
+    const env = environment('pull_request');
+    assert.equal(accepted(env), true);
+    for (const key of ['CLASSIFY_RESULT', 'QUICK_RESULT', 'README_RESULT']) {
+      for (const result of ['failure', 'cancelled', 'skipped', '']) {
+        assert.equal(accepted({ ...env, [key]: result }), false, `${key}: ${result}`);
+      }
+    }
+    for (const key of ['IMAGE_RESULT', 'OPCORE_RESULT']) {
+      assert.equal(accepted({ ...env, [key]: 'success' }), false, key);
+    }
+    assert.equal(accepted({ ...env, NATIVE_SELECTED: '' }), false);
+  }
+);
+
+it(
+  'fails the queue gate for every missing, failed or unexpectedly skipped full check',
+  { skip: process.platform === 'win32' },
+  () => {
+    for (const event of ['merge_group', 'workflow_dispatch']) {
+      const env = environment(event);
+      assert.equal(accepted(env), true, event);
+      for (const key of Object.keys(env).filter(
+        (name) => name.endsWith('_RESULT') && !['QUICK_RESULT', 'WORLD_RESULT'].includes(name)
+      )) {
+        for (const result of ['failure', 'cancelled', 'skipped', '']) {
+          assert.equal(accepted({ ...env, [key]: result }), false, `${event}: ${key}: ${result}`);
+        }
+      }
+      assert.equal(accepted({ ...env, QUICK_RESULT: 'success' }), false);
+      assert.equal(accepted({ ...env, NATIVE_SELECTED: 'unknown' }), false);
+      assert.equal(accepted({ ...env, NATIVE_SELECTED: 'false' }), false);
+      assert.equal(accepted({ ...env, EVENT_NAME: 'push' }), false);
+    }
+  }
+);
+
+it(
+  'requires World replay exactly once on web, Rust and mixed queue candidates',
+  { skip: process.platform === 'win32' },
+  () => {
+    const gate = ci.jobs.required.steps[0];
+    for (const [paths, standalone] of [
+      [['world/web/src/labels.ts'], true],
+      [['world/core/src/lib.rs', 'README.md'], true],
+      [['world/cli/src/lib.rs', 'Cargo.lock'], false],
+      [['world/web/src/labels.ts', 'lastshot/src/main.rs'], false],
+      [['docs/index.md'], false],
+    ]) {
+      const selected = classifyPaths(paths);
+      const env = environment('merge_group');
+      for (const [name, value] of Object.entries(gate.env)) {
+        const output = value.match(/needs\.classify\.outputs\.(\w+)/)?.[1];
+        if (output) env[name] = String(selected[output === 'world_rust' ? 'worldRust' : output]);
+      }
+      for (const lane of [
+        'IMAGE',
+        'HOSTED_CONFORMANCE',
+        'HOSTED_WORLD_VIEWER',
+        'TOOLING',
+        'NPM',
+        'DOCS',
+        'PYTHON',
+        'README',
+      ]) {
+        const owner = ['IMAGE', 'HOSTED_CONFORMANCE', 'HOSTED_WORLD_VIEWER'].includes(lane)
+          ? 'NATIVE'
+          : lane;
+        env[lane + '_RESULT'] = env[owner + '_SELECTED'] === 'true' ? 'success' : 'skipped';
+      }
+      for (const status of ['success', 'failure', 'cancelled', 'skipped', '']) {
+        assert.equal(
+          accepted({ ...env, WORLD_RESULT: status }),
+          status === (standalone ? 'success' : 'skipped'),
+          paths.join(', ') + ' ' + status
+        );
+      }
+      assert.equal(
+        accepted({
+          ...env,
+          WORLD_RUST_SELECTED: '',
+          WORLD_RESULT: standalone ? 'success' : 'skipped',
+        }),
+        false
+      );
+    }
+  }
+);

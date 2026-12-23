@@ -1,0 +1,44 @@
+{
+  "event": {
+    "cursor": "v2:8",
+    "recordedAt": 1725000000999,
+    "runId": "run-1",
+    "size": "medium",
+    "source": {
+      "branch": "main",
+      "repository": "open-engine/lastshot",
+      "revision": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "status": {
+      "metadata": {
+        "tokenUsage": {
+          "cacheCreationInputTokens": 100,
+          "cacheReadInputTokens": 800,
+          "complete": true,
+          "inputTokens": 1200,
+          "outputTokens": 200
+        }
+      },
+      "phase": "finished",
+      "terminalResult": {
+        "output": {
+          "kind": "verification_receipt",
+          "passed": true,
+          "summary": "checkout repaired"
+        },
+        "status": "succeeded"
+      }
+    },
+    "subscriptionId": "watch-1",
+    "title": "Repair checkout flow"
+  },
+  "params": {
+    "fromCursor": "v2:7",
+    "runId": "run-1"
+  },
+  "result": {
+    "atCursor": "v2:7",
+    "runId": "run-1",
+    "subscriptionId": "watch-1"
+  }
+}

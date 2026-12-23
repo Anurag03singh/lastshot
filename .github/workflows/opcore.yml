@@ -1,0 +1,68 @@
+name: Opcore
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Full source check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+
+      - name: Select CI lanes
+        id: paths
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+        run: bash .github/select-ci-lanes.sh | tee -a "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: steps.paths.outputs.readme_only != 'true' && steps.paths.outputs.world_only != 'true'
+        with:
+          toolchain: 1.97.0
+
+      - name: Install Opcore
+        if: steps.paths.outputs.readme_only != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          directory="$RUNNER_TEMP/opcore"
+          archive=opcore-v0.3.2-linux-x86_64.tar.gz
+          mkdir -p "$directory"
+          node scripts/distribution/github-release-asset.js the-open-engine/opcore v0.3.2 SHA256SUMS "$directory/SHA256SUMS"
+          node scripts/distribution/github-release-asset.js the-open-engine/opcore v0.3.2 "$archive" "$directory/$archive"
+          # Preserve the immutable archive binding published in the npm 0.3.2 package.
+          echo "c88ec2e1e2cbcbc20aada9fad35811108f15a9f1b7e7a2f48a59a726eb3daaf9  $directory/$archive" | sha256sum --check -
+          (cd "$directory" && sha256sum --check --ignore-missing SHA256SUMS)
+          tar -xzf "$directory/$archive" -C "$directory" opcore-linux-x86_64/bin/opcore
+          echo "$directory/opcore-linux-x86_64/bin" >> "$GITHUB_PATH"
+          "$directory/opcore-linux-x86_64/bin/opcore" --version
+
+      - name: Fetch locked Rust dependencies
+        if: steps.paths.outputs.readme_only != 'true' && steps.paths.outputs.world_only != 'true'
+        run: cargo fetch --locked
+
+      - name: Check all supported source
+        if: steps.paths.outputs.readme_only != 'true'
+        run: opcore check --repo . --committed --comparison all --providers fast
+
+      # Opcore 0.3.2 omits embedded Python assets from its Rust workspace snapshot.
+      - name: Check native Rust with complete build inputs
+        if: steps.paths.outputs.readme_only != 'true' && steps.paths.outputs.world_only != 'true'
+        run: cargo check --locked --offline --workspace --all-targets
+        env:
+          RUSTFLAGS: -Dwarnings

@@ -1,0 +1,36 @@
+{
+  "name": "@the-open-engine-company/lastshot-repository",
+  "version": "0.0.0-development",
+  "private": true,
+  "description": "Repository tooling for the Lastshot native product.",
+  "scripts": {
+    "test": "node --test tests/tooling/*.test.js",
+    "lint": "eslint --max-warnings 0 .github/ci-path-classifier.js scripts/*.js scripts/distribution/*.js npm/lastshot/**/*.js tests/tooling/*.js commitlint.config.js",
+    "lint:fix": "npm run lint -- --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "protocol:check": "cargo run -p openengine-cluster-testkit --bin generate-cluster-protocol -- --check",
+    "distribution:check": "node scripts/distribution.js check-repository",
+    "plugins:generate": "node scripts/plugins.js generate",
+    "plugins:check": "node scripts/plugins.js check",
+    "plugins:package": "node scripts/plugins.js package",
+    "rust:fmt": "cargo fmt --all -- --check",
+    "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
+    "rust:test": "cargo test --workspace",
+    "rust:docs": "RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps",
+    "rust:check": "npm run rust:fmt && npm run rust:clippy && npm run rust:test && npm run rust:docs",
+    "check": "npm run lint && npm test && npm run distribution:check && npm run protocol:check",
+    "prepare": "husky"
+  },
+  "dependencies": {
+    "js-yaml": "^4.3.2"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "^19.8.1",
+    "@commitlint/config-conventional": "^19.8.1",
+    "eslint": "^9.39.1",
+    "eslint-config-prettier": "^10.1.8",
+    "husky": "^9.1.7",
+    "prettier": "^3.10.1"
+  }
+}

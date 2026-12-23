@@ -1,0 +1,198 @@
+site_name: Lastshot
+site_description: Build your own software factory. A workflow engine for coding agents, code review and QA automation. CLI, protocol and Python SDK docs.
+site_url: https://lastshot.sh/docs/
+repo_url: https://github.com/the-open-engine/lastshot
+repo_name: the-open-engine/lastshot
+copyright: Copyright &copy; The Open Engine
+
+docs_dir: docs
+site_dir: site
+strict: true
+exclude_docs: |
+  AGENTS.md
+  CLAUDE.md
+  brand/README.md
+  requirements.lock
+  requirements.txt
+  overrides/
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  logo: brand/oec-crow.png
+  favicon: brand/oec-favicon.svg
+  font: false
+  features:
+    - content.code.copy
+    - navigation.footer
+    - navigation.indexes
+    - navigation.sections
+    - navigation.tabs
+    - navigation.top
+    - search.highlight
+    - search.suggest
+  palette:
+    - media: '(prefers-color-scheme: light)'
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Use dark mode
+    - media: '(prefers-color-scheme: dark)'
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Use light mode
+
+nav:
+  - Docs:
+      - Overview: index.md
+      - Get started:
+          - Install: getting-started/install.md
+          - Run a first task: getting-started/first-run.md
+      - Concepts:
+          - What a graph is made of: concepts/graphs.md
+          - How execution works: concepts/execution.md
+          - Runtimes and connections: concepts/runtimes-and-connections.md
+          - Targets: concepts/targets.md
+          - Delivery validation: concepts/delivery-validation.md
+  - Guides:
+      - Overview: guides/index.md
+      - Author workflows:
+          - Plan work before running it: guides/planning.md
+          - Build a review loop: guides/review-loop.md
+          - Ask a person: guides/ask-a-person.md
+          - Wait until a time: guides/wait.md
+          - Work with files and folders: guides/file-workflows.md
+          - Active Memory: guides/active-memory.md
+      - Review and delivery:
+          - Review an issue or PR: guides/review.md
+          - Review a PR in depth: guides/code-review.md
+          - Work from an issue: guides/issue-trackers.md
+          - Forge delivery: guides/forge-delivery.md
+          - Submit a stack: guides/stacks.md
+      - Run and operate:
+          - Prepare a runtime environment: guides/runtime-environments.md
+          - Observe and control runs: guides/observe-and-control.md
+          - Start runs from a scheduler: guides/schedulers.md
+      - Integrations:
+          - Use lastshot through a plugin: guides/plugins.md
+          - Use a local graph as an ACP agent: guides/acp.md
+          - Python SDK: guides/python-sdk.md
+  - World:
+      - Overview: world/index.md
+      - Export a video: world/render.md
+      - Factory feeds: world/factory-feeds.md
+      - Embed and public snapshots: world/embedding.md
+  - Reference:
+      - CLI: lastshot-cli.md
+      - Implementation details:
+          - Installation and updates: reference/installation.md
+          - Target runtime: reference/target-runtime.md
+          - Target files: reference/target-files.md
+          - Execution and delivery: reference/execution.md
+          - Memory lifecycle: reference/active-memory.md
+      - Python API:
+          - API overview: reference/python.md
+          - Client and run handle: reference/python/client.md
+          - Configuration: reference/python/configuration.md
+          - Result models: reference/python/results.md
+          - Exceptions: reference/python/errors.md
+      - Cluster protocol:
+          - API: reference/cluster/api.md
+          - Graph contract: reference/cluster/graph.md
+          - RuntimePlan: reference/runtime-plan.md
+          - Admission: reference/cluster/admission.md
+          - Lifecycle: reference/cluster/lifecycle.md
+          - Watch and replay: reference/cluster/watch.md
+          - WebSocket data plane: reference/cluster/data-plane.md
+          - Portable bindings: reference/cluster/portable-bindings.md
+  - Project:
+      - Plugin review cases: guides/plugins-review.md
+      - Documentation versions: project/versioning.md
+      - Distribution contract: lastshot-distribution.md
+      - Source-code adapters: project/source-code-adapters.md
+      - Harness adapters: project/harness-adapters.md
+  - Platform: https://app.lastshot.sh/docs
+
+plugins:
+  - search
+  - mike:
+      alias_type: redirect
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [sdks/python/src]
+          options:
+            docstring_section_style: list
+            docstring_style: google
+            heading_level: 2
+            members_order: source
+            merge_init_into_class: true
+            show_root_heading: false
+            show_source: false
+            show_signature_annotations: true
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            signature_crossrefs: true
+
+hooks:
+  - scripts/docs_hook.py
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      base_path: [docs]
+      check_paths: true
+      restrict_base_path: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - toc:
+      permalink: true
+      title: On this page
+
+extra_css:
+  - assets/fonts/fonts.css
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/command-wrap.js
+
+extra:
+  homepage: https://lastshot.sh
+  version:
+    provider: mike
+    default: current
+    alias: false
+  social:
+    - icon: fontawesome/solid/globe
+      link: https://lastshot.sh/?utm_source=github&utm_medium=docs&utm_campaign=lastshot
+      name: lastshot.sh
+    - icon: fontawesome/solid/pen-nib
+      link: https://lastshot.sh/blog/?utm_source=github&utm_medium=docs&utm_campaign=lastshot
+      name: Research blog
+    - icon: fontawesome/brands/github
+      link: https://github.com/the-open-engine/lastshot
+    - icon: fontawesome/brands/discord
+      link: https://theopenengine.com/discord
+    - icon: fontawesome/brands/linkedin
+      link: https://www.linkedin.com/company/the-open-engine-company
+    - icon: fontawesome/brands/x-twitter
+      link: https://x.com/OpenEngineHQ
+    - icon: fontawesome/brands/instagram
+      link: https://www.instagram.com/theopenengine/

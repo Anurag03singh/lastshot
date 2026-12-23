@@ -1,0 +1,13 @@
+{
+  "from": {
+    "kind": "answer",
+    "output": {
+      "feedback": ""
+    },
+    "requestId": "request-1",
+    "signals": {
+      "decision": "approved"
+    }
+  },
+  "runId": "run-1"
+}
