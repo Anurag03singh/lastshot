@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "lastshot": {
+      "type": "http",
+      "url": "https://api.app.lastshot.sh/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "dcr"
+            }
+          }
+        }
+      }
+    }
+  }
+}

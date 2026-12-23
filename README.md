@@ -1,3 +1,243 @@
-# Lastshot
+<div align="center">
 
-This repository contains the Lastshot project source.
+<a href="https://lastshot.sh/?utm_source=github&utm_medium=readme&utm_campaign=lastshot">
+  <img src="docs/brand/lastshot-lockup.png" alt="lastshot" width="840" />
+</a>
+
+**Prompts are suggestions. Graphs are enforced.**
+
+Your software factory as a typed JSON directed cyclic graph. Wrap Claude Code, Codex, Copilot CLI, and other coding agents in a deterministic engine.
+
+[lastshot.sh](https://lastshot.sh/?utm_source=github&utm_medium=readme&utm_campaign=lastshot) · [Docs](https://lastshot.sh/docs/) · [Graph mechanisms](https://lastshot.sh/engine/?utm_source=github&utm_medium=readme&utm_campaign=lastshot#mechanisms) · [World](https://lastshot.sh/world/?utm_source=github&utm_medium=readme&utm_campaign=lastshot) · [Research blog](https://lastshot.sh/blog/?utm_source=github&utm_medium=readme&utm_campaign=lastshot) · [Platform](https://app.lastshot.sh/docs) · [Discord](https://theopenengine.com/discord?from=readme)
+
+[![GitHub stars](https://img.shields.io/github/stars/the-open-engine/lastshot?style=flat&color=c2240c&labelColor=26221c)](https://github.com/the-open-engine/lastshot/stargazers) [![npm](https://img.shields.io/npm/v/@the-open-engine-company/lastshot?style=flat&color=4a433a&labelColor=26221c)](https://www.npmjs.com/package/@the-open-engine-company/lastshot) [![PyPI](https://img.shields.io/pypi/v/the-open-engine-lastshot?style=flat&color=4a433a&labelColor=26221c)](https://pypi.org/project/the-open-engine-lastshot/) [![license](https://img.shields.io/badge/license-MIT-4a433a?style=flat&labelColor=26221c)](LICENSE) [![discord](https://img.shields.io/discord/1435269500634140884?style=flat&label=discord&color=4a433a&labelColor=26221c)](https://theopenengine.com/discord?from=readme)
+
+</div>
+
+```bash
+npm install -g @the-open-engine-company/lastshot
+```
+
+Ask a single coding agent to check its own work and it stops early. Lastshot puts a deterministic
+control plane around stochastic agents: define who writes a change, who reviews it in parallel
+with fresh context, and where rejections loop back for repair. Mix Claude Code, Codex, Copilot
+CLI, Pi, Antigravity, OpenCode and Hermes across steps. Local runs use your existing CLI logins
+and subscriptions, with no lastshot account and no telemetry.
+
+## How it works
+
+Like CI, except it starts at the issue. In this custom graph, parallel independent reviews and an
+adversarial test must pass before a PR opens, and any rejection or CI failure loops back through
+repair.
+
+<p align="center">
+  <a href="https://lastshot.sh/engine/?utm_source=github&utm_medium=readme&utm_campaign=lastshot#one-graph">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/example-graph-tall-light.png" />
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/example-graph-wide-light.png" />
+      <source media="(max-width: 640px)" srcset="docs/assets/example-graph-tall-light.gif" />
+      <img src="docs/assets/example-graph-wide-light.gif" alt="Animated example lastshot graph: goal feeds a worker, acceptance review and code review run in parallel, rejections loop back through repair, and approved work passes through adversarial test, PR, CI and merge." width="840" />
+    </picture>
+  </a>
+</p>
+
+<details>
+<summary>Read the same graph as text</summary>
+
+The worker receives a goal. Acceptance review and code review run in parallel. If either rejects
+the change, or the adversarial test or CI fails, the worker repairs the change and both reviews
+run again.
+
+</details>
+
+[See a custom graph for a potentially breaking API change ↓](#design-your-own-graph-and-plan-work)
+
+### Benchmarks
+
+| Benchmark                                                                                                                             | Graph                                | Result                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **[ReviewBench](https://lastshot.sh/blog/multi-harness-review/?utm_source=github&utm_medium=readme&utm_campaign=lastshot)** (219 PRs) | Parallel Claude Code + Codex reviews | **70.7% grounded F1** (highest published entry; runners-up are closed source) in **2m 42s** per PR                                                                                     |
+| **[ProgramBench](https://lastshot.sh/blog/review-loop/?utm_source=github&utm_medium=readme&utm_campaign=lastshot)** (20 tasks)        | Two-node build-and-check loop        | Matched the larger model's score at a **median 58% of its cost** and beat it on **15 of 20** tasks at equal cost; **100 of 100** self-checking single sessions stopped after one build |
+
+Lastshot also builds itself: see [recent merged PRs](https://github.com/the-open-engine/lastshot/pulls?q=is%3Apr+is%3Amerged+author%3Aapp%2Flastshot-app) opened and verified by lastshot runs on this repository.
+
+### See it work
+
+The same arctic flight game built in one Codex session versus a three-reviewer (`functionality`, `visual`, `integrity`) lastshot repair loop. [Play both versions and explore more demos](https://lastshot.sh/engine/?utm_source=github&utm_medium=readme&utm_campaign=lastshot#before-after).
+
+<p align="center">
+  <a href="https://lastshot.sh/engine/?utm_source=github&utm_medium=readme&utm_campaign=lastshot#before-after">
+    <img src="docs/assets/boreal-before-after.webp" alt="Side-by-side comparison of the Boreal arctic flight game: without lastshot (single Codex session, low-poly terrain and simple plane) versus with lastshot (three-reviewer repair loop, glacial terrain, floatplane and full flight HUD)." width="840" />
+  </a>
+</p>
+
+## Your factory is a JSON file
+
+A lastshot factory is a [typed JSON directed cyclic graph](docs/reference/cluster/graph.md)
+committed alongside your code, separate from the [runtime plan](docs/reference/runtime-plan.md#per-node-lanes)
+that binds each node to an agent and model (for example, Codex writing and Claude Code reviewing:
+[`review-loop.graph.json`](docs/assets/review-loop/review-loop.graph.json) ·
+[`cross-vendor.runtime.json`](docs/assets/review-loop/review-loop.cross-vendor.runtime.json)). Save
+both as a [profile](docs/lastshot-cli.md#lastshot-profile-set) to run the exact same process locally,
+in CI, or on managed targets.
+
+### Deterministic control plane
+
+- **Static checks before tokens are spent:** `--validate-only` verifies payload types, bindings,
+  unreachable branches, and loop/concurrency bounds before any agent starts. [Execution rules](docs/concepts/execution.md)
+- **Verdict-driven routing:** reviewers run with fresh context and emit declared enum verdicts; a
+  deterministic state reducer chooses the next node so an agent cannot talk its way past a gate.
+- **Deterministic script steps:** run tests, linters, or builds as shell [`script`](docs/reference/runtime-plan.md#script)
+  steps with zero model calls, plus workspace [setup, startup and teardown](docs/guides/runtime-environments.md).
+- **Durable state and recovery:** local runs persist to SQLite; resume failed runs from checkpoints,
+  steer a live node, stream `watch`/`logs`, or replay in `lastshot ui`. [Observe and control](docs/guides/observe-and-control.md)
+
+### Graph mechanisms
+
+Compose the control flow your codebase actually needs. [Explore all 19 mechanisms interactively](https://lastshot.sh/engine/?utm_source=github&utm_medium=readme&utm_campaign=lastshot#mechanisms).
+
+<p align="center">
+  <a href="https://lastshot.sh/engine/?utm_source=github&utm_medium=readme&utm_campaign=lastshot#mechanisms">
+    <img src="docs/assets/graph-mechanisms.png" alt="Six lastshot graph mechanisms: map fans out a list across parallel update-and-review steps; votes routes on a 2-of-3 quorum; peers lets API and UI agents exchange messages in parallel; import nests Release, Review and Compatibility profiles; ask pauses for human approval; wait pauses until a scheduled time." width="840" />
+  </a>
+</p>
+
+| Mechanism                                                                              | What it gives you                                                                                                                                                                                                                   |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`loop`** (directed cycles)                                                           | Bounded review → reject → repair → re-review cycles with explicit retry caps                                                                                                                                                        |
+| **`par`** (parallel fan-out/join)                                                      | Run independent reviewers or tracks simultaneously (e.g. Claude Code + Codex on the same diff) and join on all verdicts                                                                                                             |
+| **`map`** (dynamic fan-out)                                                            | Fan out over a list of review units, packages, or files with bounded concurrency and join the results                                                                                                                               |
+| **`choice` & voting**                                                                  | Deterministic branching on structured verdicts or multi-reviewer quorum                                                                                                                                                             |
+| **`seq` & [profile imports](docs/reference/cluster/graph.md#profile-imports)**         | Ordered pipelines and nested subgraphs composed from saved profiles                                                                                                                                                                 |
+| **[Peer networks](docs/reference/cluster/graph.md#peer-networks)**                     | Direct agent-to-agent messaging within a stage                                                                                                                                                                                      |
+| **[Human approval](docs/guides/ask-a-person.md) & [waits](docs/guides/wait.md)**       | Pause a run for a person's answer or a scheduled time                                                                                                                                                                               |
+| **[Delivery](docs/guides/forge-delivery.md) & [files](docs/guides/file-workflows.md)** | Keep edits local, push a branch, open or merge PRs/MRs (GitHub, GHE, GitLab, Azure DevOps, Forgejo), or emit typed files                                                                                                            |
+| **[Active Memory](docs/guides/active-memory.md) & [stacks](docs/guides/stacks.md)**    | Carry lessons across runs, coordinate [plans](docs/guides/planning.md) and Platform stacked PRs, and keep [secrets](docs/concepts/runtimes-and-connections.md#runtime-configuration-contains-names-not-secret-values) out of graphs |
+
+## Get started
+
+The npm installer needs Node.js 18 or newer and supports Linux, macOS and Windows. It installs
+skills for Claude Code, Codex, Copilot CLI, Pi and Antigravity. [Installation options](docs/getting-started/install.md)
+
+### Review a pull request (zero-risk first run)
+
+The built-in [`code-review`](docs/guides/code-review.md) graph is derived from our ReviewBench
+graph. It splits a PR into review units, runs parallel Claude Code and Codex reviewers on each,
+and verifies every finding into one Markdown comment without editing tracked files.
+
+Sign in to your agent CLI, open it in your repository and ask:
+
+```text
+use lastshot's code-review graph to review PR #42
+```
+
+### Implement a change with review and repair
+
+```text
+use lastshot to let users export their data as CSV. Keep the changes local.
+```
+
+`software-change` defaults to PR delivery. Asking to keep the change local leaves the reviewed
+edits in your folder. Commit or back up work you want to keep before starting.
+
+The [CLI quick start](docs/getting-started/first-run.md) shows the equivalent task and runtime files.
+
+### Design your own graph and plan work
+
+**What if all the tests pass but a client breaks?** Suppose `GET /orders` starts including tax
+in `total`. The field is still a number. A client that adds tax itself now counts it twice.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px)" srcset="docs/assets/lastshot-workflow-api-mobile.svg" />
+    <img src="docs/assets/lastshot-workflow-api.svg" alt="An API review and three client test suites must pass. If clients need changes or the verdict is uncertain, a person must approve. Failed checks and revision requests repeat the loop. Delivery opens a PR and waits for CI." width="840" />
+  </picture>
+</p>
+
+The reviewer checks the new API behavior while `map` runs one test suite per client. Once all four
+checks pass, a [decision node](docs/reference/runtime-plan.md#decision) uses the evidence to answer
+“Do clients need changes?” This graph [asks a person](docs/guides/ask-a-person.md) to approve the
+change if the answer is yes, the model returns a tie or the winning probability falls below the
+team’s threshold. Every repair repeats all four checks.
+
+Ask your agent to design a graph for your repository, or draft a plan with acceptance criteria first:
+
+```text
+design a lastshot graph for this repo that checks API changes against each client
+```
+
+```text
+plan this with lastshot: let users export their data as CSV
+```
+
+```text
+lastshot it
+```
+
+For a hand-written graph, follow the [review loop guide](docs/guides/review-loop.md).
+
+Want feedback on your graph? Post it in [Discord](https://theopenengine.com/discord?from=readme).
+If setup or a run fails, tell us in [Discord](https://theopenengine.com/discord?from=readme).
+
+## Built-in graphs
+
+Run any built-in graph as is, or export its JSON as the start of your own with `lastshot template show <name> --json`.
+
+| Graph                                       | What it does                                                                                                                                                                                                                     |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `software-change`                           | Implements a task, runs acceptance and code review in parallel, repairs rejections, and delivers a PR                                                                                                                            |
+| [`code-review`](docs/guides/code-review.md) | Runs parallel specialist reviewers across model families and posts verified findings in one comment                                                                                                                              |
+| `pr-review`                                 | Checks how an existing pull request behaves and posts a concise review comment                                                                                                                                                   |
+| `issue-review`                              | Reviews a GitHub issue proposal and posts the report as a comment by default                                                                                                                                                     |
+| `auto-research`                             | Runs ten iterative experiment rounds by default, keeping a result only when the progress judge accepts it ([21.1× CPU demo](https://lastshot.sh/engine/?utm_source=github&utm_medium=readme&utm_campaign=lastshot#before-after)) |
+| `single-worker`                             | Runs one coding agent with no review loop                                                                                                                                                                                        |
+
+## Integrate and deploy
+
+- **Issue trackers:** start runs from Jira, Linear or GitHub issues with `--task-from` and link delivered PRs or MRs back to them. [Issue trackers](docs/guides/issue-trackers.md)
+- **Harnesses:** Claude Code, Codex, Copilot CLI, Pi, Antigravity, OpenCode and Hermes. [Supported providers](docs/project/harness-adapters.md) · [Source-code adapter contract](docs/project/source-code-adapters.md)
+- **SDK and APIs:** drive runs from Python (`pip install the-open-engine-lastshot`, [async SDK](sdks/python/README.md)), connect over WebSocket with `lastshot target serve` ([JSON-RPC API](https://lastshot.sh/docs/current/reference/cluster/api/)), or expose a saved profile through experimental [`lastshot acp`](docs/guides/acp.md).
+
+| Target            | Where work runs                                                                                                                                                                                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Local             | In your checkout or a plain folder on your machine. [Install guide](docs/getting-started/install.md)                                                                                                                                                                           |
+| Self-hosted       | On your infrastructure using the [Docker target image](docker/lastshot-target/README.md) or [Kubernetes Helm chart](charts/lastshot-target/README.md).                                                                                                                         |
+| lastshot Platform | On managed machines with organization profiles, queues and approvals. Runs start on a schedule, from new issues and pull requests, or from Slack, Teams or the API. [Platform docs](https://app.lastshot.sh/docs) · [ChatGPT, Codex and Claude plugin](docs/guides/plugins.md) |
+
+The local CLI keeps run history on your machine and sends no telemetry. Agents and scripts use
+their own tools and network settings. [Network access](docs/reference/installation.md#network-access)
+
+## World (beta)
+
+Instead of supervising individual agents, watch autonomous software factories work across all your
+projects on one open-source map where each repo is a town.
+[Explore our live map on lastshot.sh/world](https://lastshot.sh/world/?utm_source=github&utm_medium=readme&utm_campaign=lastshot).
+
+<p align="center">
+  <a href="https://lastshot.sh/world/?utm_source=github&utm_medium=readme&utm_campaign=lastshot">
+    <img src="docs/assets/lastshot-world-preview.webp" alt="Open-source Blueprint map on lastshot.sh/world showing The Open Engine's 10 repositories as connected towns." width="840" />
+  </a>
+</p>
+
+Run it locally on your own repositories with no account or API keys, or save a 15-second MP4 with
+`lastshot world render`.
+
+```bash
+lastshot world
+lastshot world --all
+```
+
+See the [World documentation](docs/world/index.md) for [MP4 export](docs/world/render.md) and
+options, and [Factory feeds](docs/world/factory-feeds.md) to stream live Platform or custom
+factories onto the map.
+
+## Community
+
+[The Open Engine](https://theopenengine.com/?utm_source=github&utm_medium=readme&utm_campaign=lastshot) · [Discord](https://theopenengine.com/discord?from=readme) · [X](https://x.com/OpenEngineHQ) · [LinkedIn](https://www.linkedin.com/company/the-open-engine-company/) · [Instagram](https://www.instagram.com/theopenengine/)
+
+## Contributing
+
+[Development guide](CONTRIBUTING.md) · [Publishing](PUBLISHING.md) · [Security](SECURITY.md) ·
+[Issues](https://github.com/the-open-engine/lastshot/issues)
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,282 @@
+use std::future::Future;
+use std::sync::Arc;
+
+use openengine_cluster_server::identity::{
+    BindingAttributes, ConnectionIdentity, ConnectionIdentityConfig, PrincipalId, TenantId,
+};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use url::Url;
+use lastshot_engine::native_v2_cli::TargetServe;
+use lastshot_engine::native_v2_files::publication::ManagedPublicationStore;
+use lastshot_engine::native_v2_hosting::{
+    ProductionHostingConfig, ProductionHostingError, build_production_target_authority,
+};
+use lastshot_engine::native_v2_target_authority::{
+    NativeV2TargetServer, OECP_PATH, OperatorDiagnosticJsonLines, OperatorDiagnosticOutput,
+    TargetAuthorityError, TargetBootstrapKey,
+};
+
+use super::contract::normalize_origin;
+
+#[derive(Debug, Error)]
+pub enum TargetServeError {
+    #[error(transparent)]
+    Hosting(#[from] ProductionHostingError),
+    #[error(transparent)]
+    Authority(#[from] TargetAuthorityError),
+    #[error("direct target server I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid direct target public origin: {0}")]
+    InvalidOrigin(String),
+    #[cfg(feature = "ui")]
+    #[error(transparent)]
+    Ui(#[from] lastshot_engine::native_v2_cli::NativeV2CliError),
+}
+
+pub async fn serve_direct_target(config: TargetServe) -> Result<(), TargetServeError> {
+    let shutdown = shutdown_signal()?;
+    let public_origin = normalize_origin(&config.public_origin)
+        .map_err(|error| TargetServeError::InvalidOrigin(error.to_string()))?;
+    let (output, collector) = diagnostic_output(config.operator_diagnostics_json)?;
+    let result = serve_target(&config, &public_origin, output, shutdown).await;
+    if let Some(collector) = collector {
+        let drained = collector.finish().await.map_err(TargetServeError::from);
+        return result.and(drained);
+    }
+    result
+}
+
+fn diagnostic_output(
+    enabled: bool,
+) -> std::io::Result<(
+    Option<OperatorDiagnosticOutput>,
+    Option<OperatorDiagnosticJsonLines>,
+)> {
+    if !enabled {
+        return Ok((None, None));
+    }
+    let (output, receiver) = OperatorDiagnosticOutput::channel();
+    let collector = OperatorDiagnosticJsonLines::start(receiver, std::io::stdout())?;
+    Ok((Some(output), Some(collector)))
+}
+
+async fn serve_target(
+    config: &TargetServe,
+    public_origin: &str,
+    output: Option<OperatorDiagnosticOutput>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), TargetServeError> {
+    tokio::pin!(shutdown);
+    let (server, listener) = tokio::select! {
+        biased;
+        () = &mut shutdown => return Ok(()),
+        prepared = prepare_server_with_output(config, public_origin, output) => prepared?,
+    };
+    eprintln!(
+        "Lastshot direct target listening on {} as {}",
+        config.listen, public_origin
+    );
+    #[cfg(feature = "ui")]
+    if config.bootstrap_key_file.is_none() {
+        eprintln!("Lastshot UI: {public_origin}/ui/");
+    }
+    serve_prepared(server, listener, shutdown).await?;
+    Ok(())
+}
+
+async fn serve_prepared<F>(
+    server: Arc<NativeV2TargetServer>,
+    listener: TcpListener,
+    shutdown: F,
+) -> Result<(), TargetServeError>
+where
+    F: Future<Output = ()>,
+{
+    server.serve_until(listener, shutdown).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn prepare_server(
+    config: &TargetServe,
+    public_origin: &str,
+) -> Result<(Arc<NativeV2TargetServer>, TcpListener), TargetServeError> {
+    prepare_server_with_output(config, public_origin, None).await
+}
+
+async fn prepare_server_with_output(
+    config: &TargetServe,
+    public_origin: &str,
+    output: Option<OperatorDiagnosticOutput>,
+) -> Result<(Arc<NativeV2TargetServer>, TcpListener), TargetServeError> {
+    let bootstrap_key = bootstrap_key(config)?;
+    let listener = TcpListener::bind(config.listen).await?;
+    let endpoint = oecp_endpoint(public_origin)?;
+    let (target, controller) = prepare_target(config, output).await?;
+    #[cfg(not(feature = "ui"))]
+    let _ = controller;
+    let server = match bootstrap_key {
+        Some(key) => NativeV2TargetServer::new_private(target, direct_identity(), endpoint, key)?,
+        None => {
+            let server = NativeV2TargetServer::new_direct(target, direct_identity(), endpoint)?
+                .with_memory_export()?;
+            #[cfg(feature = "ui")]
+            let server = with_ui(server, config, public_origin, &controller)?;
+            server
+        }
+    };
+    let server = if config.bootstrap_key_file.is_none() {
+        let host = lastshot_engine::native_v2_files::DiskFileStore::open(
+            config.storage.join("files"),
+            "direct-target".to_owned(),
+            Arc::new(lastshot_engine::native_v2_files::SingleAccountFiles {
+                principal: "direct-target".to_owned(),
+                tenant: "direct-target".to_owned(),
+            }),
+        )?;
+        server.with_files(
+            lastshot_engine::native_v2_target_authority::TargetFilesMount {
+                target: "direct-target".to_owned(),
+                host: Arc::new(host),
+                transfers: config.storage.join("file-transfers"),
+            },
+        )?
+    } else {
+        server
+    };
+    Ok((Arc::new(server), listener))
+}
+
+async fn prepare_target(
+    config: &TargetServe,
+    output: Option<OperatorDiagnosticOutput>,
+) -> Result<
+    (
+        Arc<lastshot_engine::native_v2_target_authority::NativeV2TargetAuthority>,
+        Arc<lastshot_engine::native_v2_platform::NativeV2PlatformController>,
+    ),
+    TargetServeError,
+> {
+    let file_store = if config.bootstrap_key_file.is_none() {
+        Some((
+            Arc::new(
+                lastshot_engine::native_v2_files::DiskFileStore::open(
+                    config.storage.join("files"),
+                    "direct-target".to_owned(),
+                    Arc::new(lastshot_engine::native_v2_files::SingleAccountFiles {
+                        principal: "direct-target".to_owned(),
+                        tenant: "direct-target".to_owned(),
+                    }),
+                )
+                .map_err(|_| ProductionHostingError::Storage)?,
+            ),
+            direct_identity(),
+        ))
+    } else {
+        None
+    };
+    let workspace_files = file_store.as_ref().map(|(host, identity)| {
+        lastshot_engine::native_v2_files::WorkspaceFiles {
+            host: host.clone(),
+            target: "direct-target".to_owned(),
+            identity: identity.clone(),
+            directory: config.storage.join("workspace-inputs"),
+        }
+    });
+    let hosting = ProductionHostingConfig {
+        file_store: file_store
+            .map(|(store, identity)| (store as Arc<dyn ManagedPublicationStore>, identity)),
+        workspace_files,
+        run_sizes: config
+            .bootstrap_key_file
+            .is_none()
+            .then(lastshot_engine::native_v2_hosting::host_run_sizes),
+        memory_storage: Some(config.storage.join("active-memory").join("lessons.sqlite3")),
+        storage_root: config.storage.clone(),
+        operator_diagnostic_output: output,
+        forge_network: lastshot_engine::native_v2_hosting::process_forge_network(),
+        ..ProductionHostingConfig::default()
+    };
+    let target = Arc::new(build_production_target_authority(hosting).await?);
+    // Establish target ownership and recovery before any reader observes the ledger.
+    let controller = target.controller().await?;
+    Ok((target, controller))
+}
+
+#[cfg(feature = "ui")]
+fn with_ui(
+    server: NativeV2TargetServer,
+    config: &TargetServe,
+    public_origin: &str,
+    controller: &lastshot_engine::native_v2_platform::NativeV2PlatformController,
+) -> Result<NativeV2TargetServer, TargetServeError> {
+    let ui = lastshot_engine::profile_ui::UiService::for_target(
+        std::fs::canonicalize(&config.storage)?,
+        public_origin,
+        controller.observations(),
+        lastshot_engine::native_v2_hosting::host_run_sizes(),
+    )?;
+    Ok(server.with_ui(ui)?)
+}
+
+fn bootstrap_key(config: &TargetServe) -> Result<Option<TargetBootstrapKey>, TargetServeError> {
+    Ok(config
+        .bootstrap_key_file
+        .as_deref()
+        .map(TargetBootstrapKey::load_and_unlink)
+        .transpose()?)
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+fn oecp_endpoint(origin: &str) -> Result<String, TargetAuthorityError> {
+    let mut endpoint = Url::parse(origin)
+        .map_err(|_| TargetAuthorityError::invalid("public target origin is invalid"))?;
+    let scheme = match endpoint.scheme() {
+        "http" => "ws",
+        "https" => "wss",
+        _ => {
+            return Err(TargetAuthorityError::invalid(
+                "public target origin is invalid",
+            ));
+        }
+    };
+    endpoint
+        .set_scheme(scheme)
+        .map_err(|()| TargetAuthorityError::invalid("public target origin is invalid"))?;
+    endpoint.set_path(OECP_PATH);
+    Ok(endpoint.into())
+}
+
+fn direct_identity() -> ConnectionIdentity {
+    ConnectionIdentity::new(ConnectionIdentityConfig {
+        principal: PrincipalId::new("direct-target"),
+        tenant: TenantId::new("direct-target"),
+        issued_at_ms: None,
+        expires_at_ms: u64::MAX,
+        binding_attributes: BindingAttributes::default(),
+    })
+}
+
+#[cfg(test)]
+#[path = "serve/tests.rs"]
+mod tests;

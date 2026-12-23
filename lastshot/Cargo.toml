@@ -1,0 +1,105 @@
+[package]
+name = "lastshot"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "lastshot_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lastshot"
+path = "src/main.rs"
+
+[features]
+default = ["contributed-harnesses"]
+contributed-harnesses = ["dep:jsonc-parser"]
+workspace = []
+world = ["dep:lastshot-world-cli"]
+ui = ["workspace", "dep:axum", "dep:hyper", "dep:hyper-util", "dep:include_dir"]
+
+[dependencies]
+lastshot-world-cli = { path = "../world/cli", optional = true }
+agent-client-protocol = { version = "=0.10.4", features = [
+  "unstable_session_additional_directories",
+  "unstable_session_close",
+] }
+axum = { version = "0.8", optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
+include_dir = { version = "0.7", optional = true }
+schemars.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+flate2.workspace = true
+fs2.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+httparse.workspace = true
+jsonc-parser = { version = "0.34", features = ["serde"], optional = true }
+libc.workspace = true
+keyring = { workspace = true, features = [
+  "apple-native",
+  "crypto-rust",
+  "sync-secret-service",
+  "windows-native",
+] }
+openengine-cluster-protocol.workspace = true
+openengine_cluster_client.workspace = true
+openengine-cluster-server.workspace = true
+percent-encoding = "2.3"
+rusqlite.workspace = true
+self-replace.workspace = true
+reqwest = { workspace = true, features = ["socks"] }
+rpassword.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error = "0.1.20"
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["compat"] }
+tokio-tungstenite.workspace = true
+url.workspace = true
+uuid.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Wdk_Storage_FileSystem",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_JobObjects",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_Pipes",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+dbus.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+openengine-cluster-testkit.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }

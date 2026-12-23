@@ -1,0 +1,1129 @@
+name: Release Lastshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Build without publishing or release the complete Lastshot distribution.
+        required: true
+        default: dry-run
+        type: choice
+        options:
+          - dry-run
+          - release
+      version:
+        description: Explicit Lastshot release version in X.Y.Z form.
+        required: true
+        type: string
+      release_commit:
+        description: Exact full lowercase commit SHA from main.
+        required: true
+        type: string
+      publish_pypi:
+        description: Publish Python revision 1 to PyPI; disable only when trusted publishing is unavailable.
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-lastshot
+  cancel-in-progress: false
+
+env:
+  LASTSHOT_IMAGE: ghcr.io/the-open-engine/lastshot-target
+  LASTSHOT_CHART: ghcr.io/the-open-engine/charts/lastshot-target
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      tag: ${{ steps.release.outputs.tag }}
+      tag-exists: ${{ steps.release.outputs.tag-exists }}
+      publish-latest: ${{ steps.release.outputs.publish-latest }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Validate explicit release inputs
+        shell: bash
+        env:
+          RELEASE_ACTION: ${{ inputs.action }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ACTION" == "dry-run" || "$RELEASE_ACTION" == "release" ]] || {
+            echo "::error::action must be dry-run or release"
+            exit 1
+          }
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::version must match X.Y.Z"
+            exit 1
+          }
+          major="${RELEASE_VERSION%%.*}"
+          [[ "$major" -ge 8 ]] || {
+            echo "::error::Lastshot releases must use major version 8 or newer"
+            exit 1
+          }
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::release_commit must be a full lowercase SHA"
+            exit 1
+          }
+
+      - name: Checkout exact Lastshot release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          path: release-source
+          persist-credentials: false
+          ref: ${{ inputs.release_commit }}
+
+      - name: Verify exact main commit and independent tag
+        id: release
+        shell: bash
+        working-directory: release-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ACTION: ${{ inputs.action }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags --force
+          current_commit="$(git rev-parse HEAD)"
+          [[ "$current_commit" == "$RELEASE_COMMIT" ]] || {
+            echo "::error::checkout resolved to $current_commit, not $RELEASE_COMMIT"
+            exit 1
+          }
+          git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main || {
+            echo "::error::release commit $RELEASE_COMMIT is not on main"
+            exit 1
+          }
+
+          release_tag="v$RELEASE_VERSION"
+          tag_exists=false
+          if tag_commit="$(git rev-parse -q --verify "refs/tags/${release_tag}^{commit}")"; then
+            [[ "$tag_commit" == "$RELEASE_COMMIT" ]] || {
+              echo "::error::$release_tag already resolves to $tag_commit"
+              exit 1
+            }
+            tag_exists=true
+          fi
+          if [[ "$tag_exists" == "false" ]]; then
+            green_required="$(
+              gh api "/repos/$GITHUB_REPOSITORY/commits/$RELEASE_COMMIT/check-runs?per_page=100" \
+                --jq '[.check_runs[] | select(.name == "required" and .app.slug == "github-actions" and .status == "completed" and .conclusion == "success")] | length'
+            )"
+            [[ "$green_required" -gt 0 ]] || {
+              echo "::error::$RELEASE_COMMIT has no successful CI / required check"
+              exit 1
+            }
+          fi
+
+          latest_tag="$(
+            git tag --list 'v[0-9]*' --sort=-version:refname | head -n 1
+          )"
+          publish_latest=false
+          if [[ "$tag_exists" == "false" ]]; then
+            if [[ -n "$latest_tag" ]]; then
+              latest_version="${latest_tag#v}"
+              highest_version="$(printf '%s\n%s\n' "$latest_version" "$RELEASE_VERSION" | sort -V | tail -n 1)"
+              [[ "$highest_version" == "$RELEASE_VERSION" && "$latest_version" != "$RELEASE_VERSION" ]] || {
+                echo "::error::new Lastshot version $RELEASE_VERSION must be newer than $latest_version"
+                exit 1
+              }
+            fi
+            publish_latest=true
+          elif [[ "$latest_tag" == "$release_tag" ]]; then
+            publish_latest=true
+          fi
+
+          {
+            echo "commit=$RELEASE_COMMIT"
+            echo "tag=$release_tag"
+            echo "tag-exists=$tag_exists"
+            echo "publish-latest=$publish_latest"
+            echo "version=$RELEASE_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+
+      - name: Generate or recover immutable release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          notes_name="lastshot-release-notes-v${RELEASE_VERSION}.md"
+          notes_file="$RUNNER_TEMP/$notes_name"
+          generated_file="$RUNNER_TEMP/generated-$notes_name"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            matching_assets="$(
+              gh release view "$RELEASE_TAG" --json assets \
+                --jq "[.assets[] | select(.name == \"$notes_name\")] | length"
+            )"
+            [[ "$matching_assets" -le 1 ]] || {
+              echo "::error::$RELEASE_TAG has duplicate $notes_name assets"
+              exit 1
+            }
+            if [[ "$matching_assets" -eq 1 ]]; then
+              gh release download "$RELEASE_TAG" \
+                --pattern "$notes_name" \
+                --dir "$RUNNER_TEMP"
+            fi
+          fi
+
+          if [[ -f release-source/scripts/release-notes.js ]]; then
+            node release-source/scripts/release-notes.js \
+              --repo release-source \
+              --version "$RELEASE_VERSION" \
+              --commit "$RELEASE_COMMIT" \
+              --output "$generated_file"
+            if [[ -f "$notes_file" ]]; then
+              cmp -- "$notes_file" "$generated_file" || {
+                echo "::error::$RELEASE_TAG immutable release-note asset differs from exact-source generation"
+                exit 1
+              }
+              rm -- "$generated_file"
+            else
+              mv -- "$generated_file" "$notes_file"
+            fi
+          elif [[ ! -f "$notes_file" ]]; then
+            echo "::error::$RELEASE_TAG has no immutable release-note asset and its source predates the generator"
+            exit 1
+          fi
+
+          {
+            echo "## Generated release notes"
+            echo
+            cat "$notes_file"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload deterministic release notes
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: lastshot-release-notes-v${{ steps.release.outputs.version }}
+          path: ${{ runner.temp }}/lastshot-release-notes-v${{ steps.release.outputs.version }}.md
+          if-no-files-found: error
+
+  restic:
+    needs: [plan]
+    if: inputs.action == 'dry-run' || inputs.action == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact Lastshot release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+
+      - name: Build pinned Restic sidecars for every target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p restic-output
+          source_arguments=()
+          # Immutable older release source retains its original builder interface.
+          if grep --quiet -- --source-only scripts/distribution/build-restic.sh; then
+            source_root="$RUNNER_TEMP/lastshot-restic-source"
+            scripts/distribution/build-restic.sh "$source_root" --source-only
+            source_arguments=(--volume "$source_root:/restic-source:ro"
+              --env LASTSHOT_RESTIC_SOURCE_ARCHIVE=/restic-source/restic.tar.gz)
+          fi
+          docker run --rm \
+            --volume "${PWD}:/source:ro" \
+            --volume "${PWD}/restic-output:/out" \
+            "${source_arguments[@]}" \
+            golang:1.27.1-trixie@sha256:9baa6b4187bbb98d240372a8a235ac0bb6b5ddd52bba1431dc2f7c0705862728 \
+            /source/scripts/distribution/build-restic.sh /out
+
+      - name: Upload pinned Restic sidecars
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lastshot-restic-v${{ needs.plan.outputs.version }}
+          path: restic-output/**
+          if-no-files-found: error
+
+  binaries:
+    needs: [plan, restic]
+    if: inputs.action == 'dry-run' || inputs.action == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            executable: lastshot
+            restic-executable: restic
+            c-compiler: musl-gcc
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            executable: lastshot
+            restic-executable: restic
+            c-compiler: musl-gcc
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            executable: lastshot
+            restic-executable: restic
+            c-compiler: cc
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            executable: lastshot
+            restic-executable: restic
+            c-compiler: cc
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            executable: lastshot.exe
+            restic-executable: restic.exe
+            c-compiler: cl.exe
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      BINARY_PATH: target/${{ matrix.target }}/release/${{ matrix.executable }}
+      RESTIC_PATH: restic-input/${{ matrix.target }}/${{ matrix.restic-executable }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Checkout exact Lastshot release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install pinned script dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download matching pinned Restic sidecar
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lastshot-restic-v${{ needs.plan.outputs.version }}
+          path: restic-input
+
+      - name: Restore executable permission after artifact download
+        if: runner.os != 'Windows'
+        shell: bash
+        run: chmod 755 "$RESTIC_PATH"
+
+      - name: Build embedded UI
+        run: |
+          npm --prefix ui ci --ignore-scripts
+          npm --prefix ui run build
+
+      - name: Build embedded World when present in the release source
+        if: hashFiles('world/Cargo.toml') != ''
+        run: |
+          npm --prefix world/web ci --ignore-scripts
+          npm --prefix world/web run build
+
+      - name: Setup Rust 1.97.0 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.0
+          targets: ${{ matrix.target }}
+
+      - name: Install static Linux C toolchain
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          C_COMPILER: ${{ matrix.c-compiler }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+          command -v "$C_COMPILER"
+          echo "CC=$C_COMPILER" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-lgcc" >> "$GITHUB_ENV"
+
+      - name: Verify bundled SQLite C toolchain
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          C_COMPILER: ${{ matrix.c-compiler }}
+        run: command -v "$C_COMPILER"
+
+      - name: Verify bundled SQLite MSVC toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if (-not $installation) {
+            throw 'MSVC C toolchain required by bundled SQLite is unavailable'
+          }
+
+      - name: Configure reproducible MSVC linking
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C link-arg=/Brepro" >> "$GITHUB_ENV"
+
+      - name: Stage explicit Lastshot package version
+        run: node scripts/distribution.js stage-version --tag "$RELEASE_TAG"
+        shell: bash
+
+      - name: Verify staged Lastshot package version
+        run: node scripts/distribution.js check-version --tag "$RELEASE_TAG"
+        shell: bash
+
+      - name: Build standalone Lastshot release binary
+        if: hashFiles('world/Cargo.toml') != ''
+        run: cargo build --release --locked -p lastshot --bin lastshot --features ui,world --target ${{ matrix.target }}
+
+      - name: Recover a release that predates World
+        if: hashFiles('world/Cargo.toml') == ''
+        run: cargo build --release --locked -p lastshot --bin lastshot --features ui --target ${{ matrix.target }}
+
+      - name: Verify static Linux release binary
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if readelf --program-headers "$BINARY_PATH" | grep -q INTERP; then
+            echo "::error::Linux release binary has a dynamic interpreter"
+            exit 1
+          fi
+
+      - name: Run standalone Lastshot release binary
+        run: node scripts/distribution.js smoke --binary "$BINARY_PATH"
+        shell: bash
+
+      - name: Run standalone Restic sidecar
+        run: node -e "const d=require('./scripts/distribution'); d.smokeRestic(process.env.RESTIC_PATH)"
+
+      - name: Package target archive
+        run: |
+          node scripts/distribution.js package \
+            --target "${{ matrix.target }}" \
+            --version "$RELEASE_TAG" \
+            --binary "$BINARY_PATH" \
+            --restic "$RESTIC_PATH" \
+            --out release-assets
+        shell: bash
+
+      - name: Run executable extracted from target archive
+        run: |
+          node scripts/distribution.js smoke-archive \
+            --target "${{ matrix.target }}" \
+            --archive "release-assets/lastshot-v${{ needs.plan.outputs.version }}-${{ matrix.target }}.tar.gz"
+        shell: bash
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lastshot-archive-${{ matrix.target }}
+          path: release-assets/*.tar.gz
+          if-no-files-found: error
+
+  manifest:
+    needs: [plan, binaries]
+    if: always() && needs.binaries.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Checkout exact Lastshot release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install pinned script dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download every target archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: lastshot-archive-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build and verify complete checksum manifest
+        run: node scripts/distribution.js manifest --version "$RELEASE_TAG" --dir release-assets
+        shell: bash
+
+      - name: Upload complete Lastshot distribution
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lastshot-distribution-v${{ needs.plan.outputs.version }}
+          path: |
+            release-assets/*.tar.gz
+            release-assets/lastshot-skill.md
+            release-assets/lastshot-memory-init-skill.md
+            release-assets/lastshot-graph-design-skill.md
+            release-assets/lastshot-plan-skill.md
+            release-assets/SHA256SUMS
+          if-no-files-found: error
+
+  image-input:
+    needs: [plan]
+    if: inputs.action == 'dry-run' || inputs.action == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout exact Lastshot release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install pinned script dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Package the versioned target Helm chart
+        shell: bash
+        env:
+          TAG_EXISTS: ${{ needs.plan.outputs.tag-exists }}
+        run: |
+          set -euo pipefail
+          chart=charts/lastshot-target
+          if [[ ! -f "$chart/Chart.yaml" && "$TAG_EXISTS" == "true" ]]; then
+            echo "Release source predates the target Helm chart"
+            exit 0
+          fi
+          staged="$RUNNER_TEMP/lastshot-target-chart"
+          cp -R "$chart" "$staged"
+          node - "$staged/Chart.yaml" <<'NODE'
+          const fs = require('node:fs');
+          const yaml = require('js-yaml');
+          const filename = process.argv[2];
+          const chart = yaml.load(fs.readFileSync(filename, 'utf8'));
+          chart.annotations = {
+            ...chart.annotations,
+            'org.opencontainers.image.revision': process.env.RELEASE_COMMIT,
+          };
+          fs.writeFileSync(filename, yaml.dump(chart));
+          NODE
+          mkdir -p image-artifact
+          helm package "$staged" --version "$RELEASE_VERSION" --app-version "$RELEASE_VERSION" \
+            --destination image-artifact
+          helm lint --strict "image-artifact/lastshot-target-$RELEASE_VERSION.tgz"
+
+      - name: Stage explicit Lastshot package version
+        run: node scripts/distribution.js stage-version --tag "$RELEASE_TAG"
+
+      - name: Build linux/amd64 target image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker build --pull --platform linux/amd64 \
+            --secret id=github_token,env=GH_TOKEN \
+            --build-arg "VCS_REF=$RELEASE_COMMIT" \
+            --build-arg "LASTSHOT_VERSION=$RELEASE_VERSION" \
+            --file docker/lastshot-target/Dockerfile \
+            --tag "$LASTSHOT_IMAGE:$RELEASE_VERSION" .
+
+      - name: Smoke target image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 \
+            "$LASTSHOT_IMAGE:$RELEASE_VERSION" --help >/dev/null
+          actual_version="$(
+            docker run --rm --platform linux/amd64 \
+              "$LASTSHOT_IMAGE:$RELEASE_VERSION" --version
+          )"
+          [[ "$actual_version" == "lastshot $RELEASE_VERSION" ]] || {
+            echo "::error::target image reports $actual_version"
+            exit 1
+          }
+
+      - name: Smoke Copilot as an isolated user
+        run: |
+          docker run --rm --network none --read-only \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 --env HOME=/work \
+            --entrypoint copilot "$LASTSHOT_IMAGE:$RELEASE_VERSION" \
+            --no-auto-update --version
+          docker run --rm --network none --read-only \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 --env HOME=/work \
+            --entrypoint pi "$LASTSHOT_IMAGE:$RELEASE_VERSION" --version
+          docker run --rm --network none --read-only \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 --env HOME=/work \
+            --entrypoint agy "$LASTSHOT_IMAGE:$RELEASE_VERSION" --version
+
+      - name: Smoke GitHub delivery pagination
+        run: |
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            --user 10001:10001 \
+            --mount "type=bind,src=${PWD}/docker/lastshot-target/smoke-github.py,dst=/smoke.py,readonly" \
+            --entrypoint /usr/bin/env \
+            "$LASTSHOT_IMAGE:$RELEASE_VERSION" -i PATH=/usr/local/bin:/usr/bin:/bin python3 /smoke.py
+
+      - name: Compile with the isolated runtime toolchains
+        run: |
+          docker run --rm --network none --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+            --tmpfs /work:rw,nosuid,nodev,exec,size=512m,mode=0700,uid=10001,gid=10001 \
+            --user 10001:10001 \
+            --mount "type=bind,src=${PWD}/docker/lastshot-target/smoke-toolchains.sh,dst=/smoke.sh,readonly" \
+            --mount "type=bind,src=${PWD}/rust-toolchain.toml,dst=/rust-toolchain.toml,readonly" \
+            --entrypoint /usr/bin/env \
+            "$LASTSHOT_IMAGE:$RELEASE_VERSION" -i HOME=/work/home PATH=/usr/local/bin:/usr/bin:/bin \
+            /bin/sh /smoke.sh
+
+      - name: Save exact image publication input
+        run: |
+          mkdir -p image-artifact
+          docker image save --output image-artifact/lastshot-target.tar "$LASTSHOT_IMAGE:$RELEASE_VERSION"
+
+      - name: Upload exact image publication input
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lastshot-target-image-v${{ needs.plan.outputs.version }}
+          path: image-artifact/
+          if-no-files-found: error
+
+  image-publish:
+    needs: [plan, image-input, publish]
+    if: |
+      inputs.action == 'release' &&
+      needs.image-input.result == 'success' &&
+      needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+      PUBLISH_LATEST: ${{ needs.plan.outputs.publish-latest }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Download exact image publication input
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lastshot-target-image-v${{ needs.plan.outputs.version }}
+          path: image-artifact
+
+      - name: Load exact target image publication input
+        run: |
+          docker image load --input image-artifact/lastshot-target.tar
+          docker image tag "$LASTSHOT_IMAGE:$RELEASE_VERSION" "$LASTSHOT_IMAGE:release-candidate"
+
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Publish source-verified image tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="$LASTSHOT_IMAGE:release-candidate"
+          candidate_id="$(docker image inspect --format '{{.Id}}' "$candidate")"
+          pull_log="$RUNNER_TEMP/lastshot-image-pull.log"
+
+          image_label() {
+            docker image inspect --format "{{ index .Config.Labels \"$1\" }}" "$2"
+          }
+
+          pull_verified() {
+            reference="$1"
+            if docker pull "$reference" >"$pull_log" 2>&1; then
+              existing_revision="$(image_label org.opencontainers.image.revision "$reference")"
+              existing_version="$(image_label org.opencontainers.image.version "$reference")"
+              existing_id="$(docker image inspect --format '{{.Id}}' "$reference")"
+              [[ "$existing_revision" == "$RELEASE_COMMIT" && "$existing_version" == "$RELEASE_VERSION" ]] || {
+                echo "::error::$reference already belongs to $existing_revision / $existing_version"
+                exit 1
+              }
+              [[ "$existing_id" == "$candidate_id" ]] || {
+                echo "::error::$reference does not match the exact uploaded image input"
+                exit 1
+              }
+              return 0
+            fi
+            if ! grep --quiet --ignore-case --extended-regexp 'manifest unknown|not found' "$pull_log"; then
+              cat "$pull_log" >&2
+              exit 1
+            fi
+            return 1
+          }
+
+          candidate_revision="$(image_label org.opencontainers.image.revision "$candidate")"
+          candidate_version="$(image_label org.opencontainers.image.version "$candidate")"
+          [[ "$candidate_revision" == "$RELEASE_COMMIT" && "$candidate_version" == "$RELEASE_VERSION" ]] || {
+            echo "::error::candidate image does not identify the exact release source"
+            exit 1
+          }
+
+          version_ref="$LASTSHOT_IMAGE:$RELEASE_VERSION"
+          commit_ref="$LASTSHOT_IMAGE:sha-$RELEASE_COMMIT"
+          version_exists=false
+          commit_exists=false
+          if pull_verified "$version_ref"; then version_exists=true; fi
+          if pull_verified "$commit_ref"; then commit_exists=true; fi
+
+          canonical="$candidate"
+
+          if [[ "$version_exists" == "false" ]]; then
+            docker image tag "$canonical" "$version_ref"
+            docker push "$version_ref"
+          fi
+          if [[ "$commit_exists" == "false" ]]; then
+            docker image tag "$canonical" "$commit_ref"
+            docker push "$commit_ref"
+          fi
+          if [[ "$PUBLISH_LATEST" == "true" ]]; then
+            docker image tag "$canonical" "$LASTSHOT_IMAGE:latest"
+            docker push "$LASTSHOT_IMAGE:latest"
+          else
+            echo "Keeping latest on the newer Lastshot release"
+          fi
+
+      - name: Verify anonymous image installation
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/lastshot-anonymous-docker
+        run: |
+          mkdir -p "$DOCKER_CONFIG"
+          docker pull "$LASTSHOT_IMAGE:$RELEASE_VERSION"
+
+      - name: Authenticate Helm to GHCR
+        if: hashFiles('image-artifact/lastshot-target-*.tgz') != ''
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s\n' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish or verify the immutable target Helm chart
+        if: hashFiles('image-artifact/lastshot-target-*.tgz') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          filename="lastshot-target-$RELEASE_VERSION.tgz"
+          published="$(mktemp -d)"
+          pull_log="$RUNNER_TEMP/lastshot-chart-pull.log"
+          if helm pull "oci://$LASTSHOT_CHART" --version "$RELEASE_VERSION" \
+            --destination "$published" >"$pull_log" 2>&1; then
+            # Helm archives contain build-time tar timestamps. Compare every packaged file.
+            python3 - "image-artifact/$filename" "$published/$filename" <<'PY'
+          import sys
+          import tarfile
+
+          def chart_files(path):
+              files = {}
+              with tarfile.open(path, "r:gz") as archive:
+                  for member in archive:
+                      if not member.isfile() or member.name in files:
+                          raise SystemExit(f"Unexpected chart archive entry: {member.name}")
+                      files[member.name] = archive.extractfile(member).read()
+              return files
+
+          if chart_files(sys.argv[1]) != chart_files(sys.argv[2]):
+              raise SystemExit("Published Helm chart differs from the exact release input")
+          PY
+            echo "$LASTSHOT_CHART:$RELEASE_VERSION is already published"
+          elif grep --quiet --fixed-strings "$LASTSHOT_CHART:$RELEASE_VERSION: not found" "$pull_log"; then
+            helm push "image-artifact/$filename" "oci://${LASTSHOT_CHART%/*}"
+          else
+            cat "$pull_log" >&2
+            exit 1
+          fi
+
+      - name: Verify anonymous Helm installation input
+        if: hashFiles('image-artifact/lastshot-target-*.tgz') != ''
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/lastshot-anonymous-docker
+          HELM_REGISTRY_CONFIG: ${{ runner.temp }}/lastshot-anonymous-helm/config.json
+        run: helm pull "oci://$LASTSHOT_CHART" --version "$RELEASE_VERSION" --destination "$RUNNER_TEMP"
+
+  publish:
+    needs: [plan, image-input, manifest]
+    if: |
+      always() &&
+      inputs.action == 'release' &&
+      needs.image-input.result == 'success' &&
+      needs.manifest.result == 'success'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+      PUBLISH_LATEST: ${{ needs.plan.outputs.publish-latest }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      TAG_EXISTS: ${{ needs.plan.outputs.tag-exists }}
+    steps:
+      - name: Checkout exact Lastshot release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install pinned script dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download complete Lastshot distribution
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lastshot-distribution-v${{ needs.plan.outputs.version }}
+          path: release-assets
+
+      - name: Download deterministic release notes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lastshot-release-notes-v${{ needs.plan.outputs.version }}
+          path: release-assets
+
+      - name: Create or verify independent GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes_file="release-assets/lastshot-release-notes-v${RELEASE_VERSION}.md"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "$RELEASE_TAG already has a GitHub Release"
+          elif [[ "$TAG_EXISTS" == "true" ]]; then
+            gh release create "$RELEASE_TAG" \
+              --verify-tag --latest="$PUBLISH_LATEST" \
+              --title "Lastshot v$RELEASE_VERSION" \
+              --notes-file "$notes_file"
+          else
+            gh release create "$RELEASE_TAG" \
+              --target "$RELEASE_COMMIT" --latest="$PUBLISH_LATEST" \
+              --title "Lastshot v$RELEASE_VERSION" \
+              --notes-file "$notes_file"
+          fi
+          gh release edit "$RELEASE_TAG" \
+            --latest="$PUBLISH_LATEST" \
+            --notes-file "$notes_file"
+          published_notes="$RUNNER_TEMP/published-release-notes.md"
+          gh release view "$RELEASE_TAG" --json body | jq --join-output '.body' > "$published_notes"
+          cmp -- "$notes_file" "$published_notes" || {
+            echo "::error::$RELEASE_TAG release notes differ byte-for-byte from the immutable artifact"
+            exit 1
+          }
+          latest_tag="$(gh api "/repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          if [[ "$PUBLISH_LATEST" == "true" ]]; then
+            [[ "$latest_tag" == "$RELEASE_TAG" ]] || {
+              echo "::error::$RELEASE_TAG did not acquire Latest ownership"
+              exit 1
+            }
+          else
+            [[ "$latest_tag" != "$RELEASE_TAG" ]] || {
+              echo "::error::$RELEASE_TAG retained Latest ownership"
+              exit 1
+            }
+          fi
+
+      - name: Verify existing assets and upload only missing names
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/distribution.js publish-assets --tag "$RELEASE_TAG" --dir release-assets
+
+  shim-input:
+    needs: [plan, manifest, publish]
+    if: |
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.manifest.result == 'success' &&
+      (
+        inputs.action == 'dry-run' ||
+        (inputs.action == 'release' && needs.publish.result == 'success')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Checkout exact Lastshot release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - name: Install pinned script dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download dry-run Lastshot distribution
+        if: inputs.action == 'dry-run'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lastshot-distribution-v${{ needs.plan.outputs.version }}
+          path: release-assets
+
+      - name: Download published Lastshot distribution
+        if: inputs.action == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" \
+            --pattern 'SHA256SUMS' \
+            --pattern 'lastshot-skill.md' \
+            --pattern 'lastshot-memory-init-skill.md' \
+            --pattern 'lastshot-graph-design-skill.md' \
+            --pattern 'lastshot-plan-skill.md' \
+            --pattern "lastshot-v${RELEASE_VERSION}-*.tar.gz" \
+            --dir release-assets
+
+      - name: Verify exact shim distribution inputs
+        run: node scripts/distribution.js verify --version "$RELEASE_VERSION" --dir release-assets
+
+      - name: Stage explicit npm shim version
+        working-directory: npm/lastshot
+        run: npm version "$RELEASE_VERSION" --no-git-tag-version
+
+      - name: Pack exact npm shim publication input
+        shell: bash
+        run: |
+          mkdir -p shim-release
+          npm pack ./npm/lastshot --pack-destination shim-release
+
+      - name: Install exact shim tarball against verified release inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_root="$RUNNER_TEMP/lastshot-shim-install"
+          tarballs=(./shim-release/*.tgz)
+          [[ "${#tarballs[@]}" -eq 1 ]]
+          npm install --ignore-scripts --prefix "$install_root" "${tarballs[0]}"
+          package_root="$install_root/node_modules/@the-open-engine-company/lastshot"
+          node - "$package_root" "$PWD/release-assets" <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const [packageRoot, releaseDirectory] = process.argv.slice(2);
+          const { install } = require(path.join(packageRoot, 'lib', 'install'));
+          const { SKILL_NAMES, managedSource } = require(path.join(packageRoot, 'lib', 'skills'));
+          const installRoot = path.resolve(packageRoot, '..', '..', '..');
+          const homeDirectory = path.join(installRoot, 'home');
+          const options = {
+              packageRoot,
+              homeDirectory,
+              environment: {},
+              platform: 'linux',
+              arch: 'x64',
+              fetchBuffer(url) {
+                const filename = path.basename(new URL(url).pathname);
+                return Promise.resolve(fs.readFileSync(path.join(releaseDirectory, filename)));
+              },
+            };
+          (async () => {
+            await install(options);
+            const skillFiles = SKILL_NAMES.flatMap((name) => [
+              path.join(homeDirectory, '.agents', 'skills', name, 'SKILL.md'),
+              path.join(homeDirectory, '.claude', 'skills', name, 'SKILL.md'),
+            ]);
+            const installed = skillFiles.map((filename) => fs.readFileSync(filename, 'utf8'));
+            SKILL_NAMES.forEach((name, index) => {
+              assert.equal(installed[index * 2], installed[index * 2 + 1]);
+              assert.ok(managedSource(installed[index * 2]).startsWith(`---\nname: ${name}\n`));
+            });
+            await install(options);
+            assert.deepEqual(
+              skillFiles.map((filename) => fs.readFileSync(filename, 'utf8')),
+              installed
+            );
+          })().catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          NODE
+          actual_version="$("$install_root/node_modules/.bin/lastshot" --version)"
+          [[ "$actual_version" == "lastshot $RELEASE_VERSION" ]]
+
+      - name: Dry-run npm shim publication
+        if: inputs.action == 'dry-run'
+        shell: bash
+        run: |
+          npm publish --dry-run --access public ./shim-release/*.tgz
+
+      - name: Upload exact npm shim publication input
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lastshot-shim-v${{ needs.plan.outputs.version }}
+          path: shim-release/*.tgz
+          if-no-files-found: error
+
+  shim-publish:
+    needs: [plan, image-publish, shim-input]
+    if: |
+      always() &&
+      inputs.action == 'release' &&
+      needs.image-publish.result == 'success' &&
+      needs.shim-input.result == 'success'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Download exact npm shim publication input
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lastshot-shim-v${{ needs.plan.outputs.version }}
+          path: shim-release
+
+      - name: Idempotently publish standalone Lastshot shim package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="@the-open-engine-company/lastshot@$RELEASE_VERSION"
+          tarballs=(./shim-release/*.tgz)
+          [[ "${#tarballs[@]}" -eq 1 ]]
+          local_integrity="$(
+            node - "${tarballs[0]}" <<'NODE'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const digest = crypto
+            .createHash('sha512')
+            .update(fs.readFileSync(process.argv[2]))
+            .digest('base64');
+          process.stdout.write(`sha512-${digest}`);
+          NODE
+          )"
+          if published="$(npm view "$package" version 2>/dev/null)"; then
+            [[ "$published" == "$RELEASE_VERSION" ]] || {
+              echo "::error::$package resolved to unexpected version $published"
+              exit 1
+            }
+            registry_integrity="$(npm view "$package" dist.integrity)"
+            [[ "$registry_integrity" == "$local_integrity" ]] || {
+              echo "::error::$package exists with different tarball integrity"
+              exit 1
+            }
+            echo "$package is already published; recovery is complete"
+          else
+            npm publish --provenance --access public ./shim-release/*.tgz
+          fi
+
+  python-sdk-release:
+    needs: [plan, shim-publish]
+    if: |
+      always() &&
+      inputs.action == 'release' &&
+      needs.plan.result == 'success' &&
+      needs.shim-publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      actions: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+      PUBLISH_PYPI: ${{ inputs.publish_pypi }}
+    steps:
+      - name: Dispatch and await standalone Python SDK release
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_id="$(
+            gh api --method POST "/repos/$GITHUB_REPOSITORY/actions/workflows/release-python.yml/dispatches" \
+              -f ref=main \
+              -F return_run_details=true \
+              -f 'inputs[action]=release' \
+              -f "inputs[lastshot_version]=$RELEASE_VERSION" \
+              -f 'inputs[sdk_revision]=1' \
+              -f "inputs[release_commit]=$RELEASE_COMMIT" \
+              -f "inputs[publish_pypi]=$PUBLISH_PYPI" \
+              --jq '.workflow_run_id'
+          )"
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Python SDK dispatch did not return a run ID; inspect its runs before retrying"
+            exit 1
+          }
+          echo "Python SDK: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          # Dispatch receipts can precede read visibility in the Actions API.
+          for attempt in {1..12}; do
+            if gh run view "$run_id" --json status > /dev/null; then
+              break
+            fi
+            if [[ "$attempt" -eq 12 ]]; then
+              echo "::error::Python SDK run $run_id did not become readable after 12 attempts"
+              exit 1
+            fi
+            sleep 5
+          done
+          gh run watch "$run_id" --exit-status --interval 15
+
+  docs:
+    needs: [plan, python-sdk-release]
+    if: |
+      always() &&
+      inputs.action == 'release' &&
+      needs.plan.result == 'success' &&
+      needs.python-sdk-release.result == 'success'
+    permissions:
+      contents: write
+      id-token: write
+      pages: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      version: ${{ needs.plan.outputs.tag }}
+      release_commit: ${{ needs.plan.outputs.commit }}
+      stable: ${{ needs.plan.outputs.publish-latest == 'true' }}

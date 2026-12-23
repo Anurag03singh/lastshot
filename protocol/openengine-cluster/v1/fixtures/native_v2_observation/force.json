@@ -1,0 +1,31 @@
+{
+  "params": {
+    "runId": "run-1"
+  },
+  "result": {
+    "atCursor": "v2:10",
+    "runId": "run-1",
+    "size": "medium",
+    "source": {
+      "branch": "main",
+      "repository": "open-engine/lastshot",
+      "revision": "0123456789abcdef0123456789abcdef01234567"
+    },
+    "status": {
+      "activeExecutions": [
+        {
+          "execution": "opaque-verifier-a",
+          "node": "verify-a",
+          "startedAt": 1725000000123
+        },
+        {
+          "execution": "opaque-verifier-b",
+          "node": "verify-b",
+          "startedAt": 1725000000123
+        }
+      ],
+      "phase": "stopping"
+    },
+    "title": "Repair checkout flow"
+  }
+}

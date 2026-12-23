@@ -1,0 +1,44 @@
+{
+  "document": {
+    "artifactProfile": {
+      "allowedMediaTypes": [
+        "application/json"
+      ],
+      "allowedTypeIds": [
+        "openengine.result@1"
+      ],
+      "minimumRedaction": "internal"
+    },
+    "binding": {
+      "profile": "fixture.worker/v1",
+      "protocol": "fixture",
+      "version": "1"
+    },
+    "capabilityPolicy": {
+      "autonomy": "strict",
+      "permissionPolicy": "policy.strict@1"
+    },
+    "contract": {
+      "errors": [
+        "timeout",
+        "crash",
+        "malformed",
+        "refusal"
+      ],
+      "input": {
+        "kind": "string"
+      },
+      "output": {
+        "kind": "string"
+      },
+      "verifier": null
+    },
+    "credentialRequirements": [
+      "credential.test@1"
+    ],
+    "graphProfiles": [],
+    "worker": "mock.worker@1"
+  },
+  "expectedCode": "EMPTY_GRAPH_PROFILES",
+  "fixtureKind": "descriptor"
+}
